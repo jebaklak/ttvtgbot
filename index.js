@@ -2,7 +2,7 @@ import express from "express";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import axios from "axios";
-import { Telegraf } from "telegraf";
+import { Telegraf, Markup } from "telegraf";
 import crypto from "crypto";
 
 const app = express();
@@ -11,30 +11,27 @@ const io = new Server(httpServer, { cors: { origin: "*" } });
 
 // --- Config ---
 const PORT = process.env.PORT || 3000;
-const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID?.trim();
-const TWITCH_CLIENT_SECRET = process.env.TWITCH_CLIENT_SECRET?.trim();
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN?.trim();
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID?.trim();
-
-// Render автоматически предоставляет RENDER_EXTERNAL_URL, используем его как запасной вариант!
-const RAW_APP_URL = process.env.APP_URL || process.env.RENDER_EXTERNAL_URL;
-const APP_URL = RAW_APP_URL ? RAW_APP_URL.trim().replace(/\/$/, "") : null;
-const WEBHOOK_SECRET = (process.env.TWITCH_WEBHOOK_SECRET || "super_secret_key_123").trim();
+const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID;
+const TWITCH_CLIENT_SECRET = process.env.TWITCH_CLIENT_SECRET;
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const APP_URL = process.env.APP_URL?.replace(/\/$/, ""); // Убираем слэш на конце, если есть
+const WEBHOOK_SECRET = process.env.TWITCH_WEBHOOK_SECRET || "super_secret_key_123";
 
 // Настройки для GitHub Gist
-const GIST_ID = process.env.GIST_ID?.trim();
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN?.trim();
+const GIST_ID = process.env.GIST_ID;
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GIST_FILENAME = "streamers.json";
 
 // --- State & Storage ---
 let monitoredStreamers = [];
 let appAccessToken = null;
 let isBotActive = true;
-const processedMessages = new Set(); // Защита от повторной отправки одного и того же вебхука
 
+// Загрузка стримеров из GitHub Gist
 async function loadStreamers() {
   if (!GIST_ID || !GITHUB_TOKEN) {
-    console.warn("⚠️ GIST_ID или GITHUB_TOKEN не заданы! Список хранится только в памяти.");
+    console.warn("⚠️ GIST_ID или GITHUB_TOKEN не заданы! Список будет храниться только в памяти.");
     return;
   }
   try {
@@ -50,9 +47,7 @@ async function loadStreamers() {
       monitoredStreamers = parsed.map(s => ({
         ...s,
         record: s.record ?? true,
-        quality: s.quality ?? "best",
-        lastTitle: s.lastTitle ?? null,
-        lastCategory: s.lastCategory ?? null
+        quality: s.quality ?? "best"
       }));
       console.log(`📂 Загружено стримеров из Gist: ${monitoredStreamers.length}`);
     } else {
@@ -65,9 +60,11 @@ async function loadStreamers() {
   }
 }
 
+// Сохранение стримеров в GitHub Gist
 async function saveStreamers() {
   if (!GIST_ID || !GITHUB_TOKEN) return;
   try {
+    // Чтобы не затирать Gist лишний раз при смене только статуса онлайна, сохраняем чистую конфигурацию
     await axios.patch(
       `https://api.github.com/gists/${GIST_ID}`,
       {
@@ -91,56 +88,144 @@ async function saveStreamers() {
 
 // --- Telegram Bot ---
 const bot = TELEGRAM_BOT_TOKEN ? new Telegraf(TELEGRAM_BOT_TOKEN) : null;
+
+const VALID_QUALITIES = ["1080p", "720p", "480p", "audio_only", "best"];
+const QUALITY_LABELS = {
+  "best":       "Best available quality (falls back to audio_only)",
+  "1080p":      "1080p (falls back to audio_only if unavailable)",
+  "720p":       "720p (falls back to audio_only if unavailable)",
+  "480p":       "480p (falls back to audio_only if unavailable)",
+  "audio_only": "Audio only",
+};
+const QUALITY_SHORT_LABELS = {
+  "best": "Best",
+  "1080p": "1080p",
+  "720p": "720p",
+  "480p": "480p",
+  "audio_only": "Audio only",
+};
+
+// Reply keyboard (persistent menu, can be hidden)
+const MAIN_MENU_BUTTONS = {
+  ADD: "➕ Add streamer",
+  REMOVE: "❌ Remove streamer",
+  LIST: "📋 List streamers",
+  HELP: "📖 Help",
+  HIDE: "🙈 Hide menu",
+};
+
+function mainMenuKeyboard() {
+  return Markup.keyboard([
+    [MAIN_MENU_BUTTONS.ADD, MAIN_MENU_BUTTONS.REMOVE],
+    [MAIN_MENU_BUTTONS.LIST, MAIN_MENU_BUTTONS.HELP],
+    [MAIN_MENU_BUTTONS.HIDE],
+  ]).resize();
+}
+
+// Per-chat pending input state for keyboard-driven add/remove flow
+const pendingAction = new Map(); // chatId -> "add" | "remove"
+
+// Inline keyboard with per-streamer Record on/off + Quality selection
+function streamerControlKeyboard(streamer) {
+  const rows = [];
+  rows.push([
+    Markup.button.callback(
+      `${streamer.record ? "🔴 Recording: ON" : "⚪ Recording: OFF"} (tap to toggle)`,
+      `rec:${streamer.login}`
+    ),
+  ]);
+
+  const qualityRow = VALID_QUALITIES.map((q) => {
+    const current = (streamer.quality ?? "best") === q;
+    return Markup.button.callback(
+      `${current ? "✅ " : ""}${QUALITY_SHORT_LABELS[q]}`,
+      `q:${streamer.login}:${q}`
+    );
+  });
+  // split quality buttons into rows of 3
+  for (let i = 0; i < qualityRow.length; i += 3) {
+    rows.push(qualityRow.slice(i, i + 3));
+  }
+
+  return Markup.inlineKeyboard(rows);
+}
+
+function streamerControlText(streamer) {
+  return (
+    `⚙️ Controls for *${streamer.login}*\n` +
+    `Status: ${streamer.status}\n` +
+    `Recording: ${streamer.record ? "ON 🔴" : "OFF ⚪"}\n` +
+    `Quality: ${streamer.quality ?? "best"}`
+  );
+}
+
 if (bot) {
-  bot.start((ctx) => ctx.reply("🚀 Instant Stream Monitor is ACTIVE!\n\nUse /id to get your Chat ID."));
-  
+  bot.start((ctx) => {
+    pendingAction.delete(ctx.chat.id);
+    ctx.reply(
+      "🚀 Instant Stream Monitor is ACTIVE!\n\nUse /id to get your Chat ID.",
+      mainMenuKeyboard()
+    );
+  });
+
+  bot.command("menu", (ctx) => {
+    pendingAction.delete(ctx.chat.id);
+    ctx.reply("📋 Menu:", mainMenuKeyboard());
+  });
+
   bot.command("id", (ctx) => {
     ctx.reply(`🆔 Your Chat ID is: ${ctx.chat.id}`);
   });
 
-  bot.command("add", async (ctx) => {
-    const login = ctx.message.text.split(" ")[1];
+  async function doAdd(ctx, login) {
     if (!login) return ctx.reply("❌ Usage: /add username");
     const res = await addStreamer(login);
     if (res.error) return ctx.reply(`❌ ${res.error}`);
     await saveStreamers();
-    ctx.reply(`✅ Added ${login}. Notifications are ON, PC Recording is OFF by default. Use /record ${login} to enable recording.`);
+    const streamer = monitoredStreamers.find(s => s.login.toLowerCase() === login.toLowerCase());
+    await ctx.reply(
+      `✅ Added ${streamer.login}. Notifications are ON, PC Recording is OFF by default.\n\nUse the buttons below to configure recording and quality:`
+    );
+    await ctx.reply(streamerControlText(streamer), {
+      parse_mode: "Markdown",
+      ...streamerControlKeyboard(streamer),
+    });
+  }
+
+  async function doRemove(ctx, login) {
+    const index = monitoredStreamers.findIndex(s => s.login.toLowerCase() === login?.toLowerCase());
+    if (index === -1) return ctx.reply("❌ Not found.");
+
+    const streamer = monitoredStreamers[index];
+    monitoredStreamers.splice(index, 1);
+    await saveStreamers();
+
+    await unsubscribeFromEventSub(streamer.id);
+    ctx.reply(`✅ Removed ${streamer.login} and deleted Twitch subscriptions.`);
+  }
+
+  bot.command("add", async (ctx) => {
+    const login = ctx.message.text.split(" ")[1];
+    await doAdd(ctx, login);
   });
 
   bot.command("remove", async (ctx) => {
     const login = ctx.message.text.split(" ")[1]?.toLowerCase();
-    const index = monitoredStreamers.findIndex(s => s.login.toLowerCase() === login);
-    if (index === -1) return ctx.reply("❌ Not found.");
-    
-    const streamer = monitoredStreamers[index];
-    monitoredStreamers.splice(index, 1);
-    await saveStreamers();
-    
-    await unsubscribeFromEventSub(streamer.id);
-    ctx.reply(`✅ Removed ${login} and deleted Twitch subscriptions.`);
+    await doRemove(ctx, login);
   });
 
   bot.command("record", async (ctx) => {
     const login = ctx.message.text.split(" ")[1]?.toLowerCase();
     if (!login) return ctx.reply("❌ Usage: /record username");
-    
+
     const streamer = monitoredStreamers.find(s => s.login.toLowerCase() === login);
     if (!streamer) return ctx.reply("❌ Not found.");
-    
+
     streamer.record = !streamer.record;
     await saveStreamers();
-    
+
     ctx.reply(`🔴 PC Recording for ${streamer.login} is now ${streamer.record ? 'ON' : 'OFF'}.`);
   });
-
-  const VALID_QUALITIES = ["1080p", "720p", "480p", "audio_only", "best"];
-  const QUALITY_LABELS = {
-    "best":       "Best available quality (falls back to audio_only)",
-    "1080p":      "1080p (falls back to audio_only if unavailable)",
-    "720p":       "720p (falls back to audio_only if unavailable)",
-    "480p":       "480p (falls back to audio_only if unavailable)",
-    "audio_only": "Audio only",
-  };
 
   bot.command("quality", async (ctx) => {
     const parts = ctx.message.text.split(" ");
@@ -175,26 +260,15 @@ if (bot) {
     ctx.reply(`🎥 Recording quality for ${streamer.login} set to: ${quality}\n\n${QUALITY_LABELS[quality]}`);
   });
 
-  // НОВАЯ КОМАНДА: Проверка статуса вебхуков прямо из Telegram!
-  bot.command("webhooks", async (ctx) => {
-    if (!appAccessToken) await getAppAccessToken();
-    try {
-      const subsRes = await axios.get("https://api.twitch.tv/helix/eventsub/subscriptions", {
-        headers: { "Client-ID": TWITCH_CLIENT_ID, Authorization: `Bearer ${appAccessToken}` }
-      });
-      const subs = subsRes.data.data;
-      if (subs.length === 0) {
-        return ctx.reply(`⚠️ Вебхуков нет!\nТекущий APP_URL: ${APP_URL || "НЕ ЗАДАН"}`);
-      }
-      const summary = subs.map(s => {
-        const st = monitoredStreamers.find(m => m.id === s.condition.broadcaster_user_id);
-        const name = st ? st.login : s.condition.broadcaster_user_id;
-        return `• ${name}: ${s.type} (v${s.version}) — [${s.status}]`;
-      }).join("\n");
-      ctx.reply(`📡 Активные вебхуки (${subs.length}):\nURL: ${APP_URL}\n\n${summary}`);
-    } catch (err) {
-      ctx.reply(`❌ Ошибка проверки вебхуков: ${err.message}`);
-    }
+  bot.command("streamer", async (ctx) => {
+    const login = ctx.message.text.split(" ")[1]?.toLowerCase();
+    if (!login) return ctx.reply("❌ Usage: /streamer username");
+    const streamer = monitoredStreamers.find(s => s.login.toLowerCase() === login);
+    if (!streamer) return ctx.reply("❌ Not found.");
+    ctx.reply(streamerControlText(streamer), {
+      parse_mode: "Markdown",
+      ...streamerControlKeyboard(streamer),
+    });
   });
 
   bot.command("commands", (ctx) => {
@@ -203,9 +277,11 @@ if (bot) {
       "/add <username> — Add a streamer to monitor\n" +
       "/remove <username> — Remove a streamer\n" +
       "/list — Show all monitored streamers with status\n" +
+      "/streamer <username> — Show inline controls (record + quality)\n" +
       "/record <username> — Toggle PC recording on/off\n" +
       "/quality <username> <quality> — Set recording quality\n" +
-      "/webhooks — Check Twitch EventSub status\n" +
+      "   Options: best | 1080p | 720p | 480p | audio_only\n" +
+      "/menu — Show the reply keyboard menu\n" +
       "/id — Get your Telegram Chat ID\n" +
       "/commands — Show this help message"
     );
@@ -217,11 +293,108 @@ if (bot) {
     ).join("\n");
     ctx.reply(`📋 List:\n${list || "Empty"}`);
   });
+
+  // --- Reply-keyboard button handling (text messages) ---
+  bot.hears(MAIN_MENU_BUTTONS.ADD, (ctx) => {
+    pendingAction.set(ctx.chat.id, "add");
+    ctx.reply("✏️ Send the Twitch username to add.");
+  });
+
+  bot.hears(MAIN_MENU_BUTTONS.REMOVE, (ctx) => {
+    pendingAction.set(ctx.chat.id, "remove");
+    ctx.reply("✏️ Send the Twitch username to remove.");
+  });
+
+  bot.hears(MAIN_MENU_BUTTONS.LIST, (ctx) => {
+    const list = monitoredStreamers.map(s =>
+      `• ${s.login} (${s.status}) [Record: ${s.record ? 'ON' : 'OFF'}] [Quality: ${s.quality ?? 'best'}]`
+    ).join("\n");
+    ctx.reply(`📋 List:\n${list || "Empty"}`);
+  });
+
+  bot.hears(MAIN_MENU_BUTTONS.HELP, (ctx) => {
+    ctx.reply(
+      "📖 Available Commands:\n\n" +
+      "/add <username> — Add a streamer to monitor\n" +
+      "/remove <username> — Remove a streamer\n" +
+      "/list — Show all monitored streamers with status\n" +
+      "/streamer <username> — Show inline controls (record + quality)\n" +
+      "/record <username> — Toggle PC recording on/off\n" +
+      "/quality <username> <quality> — Set recording quality\n" +
+      "/menu — Show the reply keyboard menu\n" +
+      "/id — Get your Telegram Chat ID"
+    );
+  });
+
+  bot.hears(MAIN_MENU_BUTTONS.HIDE, (ctx) => {
+    pendingAction.delete(ctx.chat.id);
+    ctx.reply("🙈 Menu hidden. Send /menu to bring it back.", Markup.removeKeyboard());
+  });
+
+  // Generic text handler: resolves pending add/remove flow started from the reply keyboard
+  bot.on("text", async (ctx, next) => {
+    const chatId = ctx.chat.id;
+    const action = pendingAction.get(chatId);
+    if (!action) return next ? next() : undefined;
+
+    const text = ctx.message.text.trim();
+    pendingAction.delete(chatId);
+
+    if (action === "add") {
+      await doAdd(ctx, text);
+    } else if (action === "remove") {
+      await doRemove(ctx, text.toLowerCase());
+    }
+  });
+
+  // --- Inline keyboard callback handling (record toggle + quality pick) ---
+  bot.on("callback_query", async (ctx) => {
+    const data = ctx.callbackQuery.data || "";
+
+    try {
+      if (data.startsWith("rec:")) {
+        const login = data.slice(4);
+        const streamer = monitoredStreamers.find(s => s.login.toLowerCase() === login.toLowerCase());
+        if (!streamer) return ctx.answerCbQuery("❌ Not found.");
+
+        streamer.record = !streamer.record;
+        await saveStreamers();
+
+        await ctx.editMessageText(streamerControlText(streamer), {
+          parse_mode: "Markdown",
+          ...streamerControlKeyboard(streamer),
+        });
+        return ctx.answerCbQuery(`Recording ${streamer.record ? "ON" : "OFF"}`);
+      }
+
+      if (data.startsWith("q:")) {
+        const [, login, quality] = data.split(":");
+        const streamer = monitoredStreamers.find(s => s.login.toLowerCase() === login.toLowerCase());
+        if (!streamer) return ctx.answerCbQuery("❌ Not found.");
+        if (!VALID_QUALITIES.includes(quality)) return ctx.answerCbQuery("❌ Invalid quality.");
+
+        streamer.quality = quality;
+        await saveStreamers();
+
+        await ctx.editMessageText(streamerControlText(streamer), {
+          parse_mode: "Markdown",
+          ...streamerControlKeyboard(streamer),
+        });
+        return ctx.answerCbQuery(`Quality set to ${quality}`);
+      }
+
+      return ctx.answerCbQuery();
+    } catch (err) {
+      console.error("❌ Callback Error:", err.message);
+      try { await ctx.answerCbQuery("❌ Error"); } catch {}
+    }
+  });
 }
 
 async function startBot() {
   if (!bot) return;
   try {
+    // dropPendingUpdates помогает избежать спама старыми командами при перезапуске на Render
     await bot.launch({ dropPendingUpdates: true });
     console.log("✅ Telegram Bot launched!");
   } catch (err) {
@@ -234,6 +407,7 @@ async function startBot() {
   }
 }
 
+// Корректная остановка бота при перезапуске контейнера Render
 process.once("SIGINT", () => bot && isBotActive && bot.stop("SIGINT"));
 process.once("SIGTERM", () => bot && isBotActive && bot.stop("SIGTERM"));
 
@@ -268,7 +442,9 @@ async function addStreamer(login) {
     }
     return streamer;
   } catch (err) {
-    if (err.response?.status === 401) await getAppAccessToken();
+    if (err.response?.status === 401) {
+      await getAppAccessToken();
+    }
     return { error: err.message };
   }
 }
@@ -291,19 +467,8 @@ async function unsubscribeFromEventSub(userId) {
   }
 }
 
-// ИСПРАВЛЕНО: У каждого события своя актуальная версия по стандарту Twitch API
-const EVENTSUB_TYPES = [
-  { type: "stream.online", version: "1" },
-  { type: "stream.offline", version: "1" },
-  { type: "channel.update", version: "2" }, // Версия 2 обязательна!
-];
-
 async function syncEventSub() {
-  if (!APP_URL) {
-    console.warn("⚠️ APP_URL не задан! Вебхуки Twitch EventSub НЕ могут быть зарегистрированы.");
-    return;
-  }
-  if (!appAccessToken) await getAppAccessToken();
+  if (!APP_URL || !appAccessToken) return;
   const callbackUrl = `${APP_URL}/api/twitch/webhook`;
   
   try {
@@ -312,16 +477,15 @@ async function syncEventSub() {
     });
     
     const existingSubs = subsRes.data.data;
-    console.log(`📡 Twitch has ${existingSubs.length} active subscriptions. Target callback: ${callbackUrl}`);
+    console.log(`📡 Twitch has ${existingSubs.length} active subscriptions.`);
 
     for (const sub of existingSubs) {
       const isWrongUrl = sub.transport.callback !== callbackUrl;
-      const isFailed = sub.status !== "enabled" && sub.status !== "webhook_callback_verification_pending";
+      const isFailed = sub.status === "notification_failures_exceeded";
       const isOrphaned = !monitoredStreamers.find(s => s.id === sub.condition.broadcaster_user_id);
-      const isOldVersion = sub.type === "channel.update" && sub.version !== "2";
       
-      if (isWrongUrl || isFailed || isOrphaned || isOldVersion) {
-        let reason = isWrongUrl ? "URL Mismatch" : (isFailed ? `Status: ${sub.status}` : (isOldVersion ? "Old v1" : "Orphaned"));
+      if (isWrongUrl || isFailed || isOrphaned) {
+        let reason = isWrongUrl ? "URL Mismatch" : (isFailed ? "Failed" : "Orphaned");
         console.log(`🗑️ Deleting invalid sub: ${sub.type} (Reason: ${reason})`);
         await axios.delete(`https://api.twitch.tv/helix/eventsub/subscriptions?id=${sub.id}`, {
           headers: { "Client-ID": TWITCH_CLIENT_ID, Authorization: `Bearer ${appAccessToken}` }
@@ -329,30 +493,28 @@ async function syncEventSub() {
       }
     }
 
+    const types = ["stream.online", "stream.offline", "channel.update"];
     for (const streamer of monitoredStreamers) {
-      for (const { type, version } of EVENTSUB_TYPES) {
+      for (const type of types) {
         const alreadyExists = existingSubs.find(s => 
           s.type === type && 
-          s.version === version &&
           s.condition.broadcaster_user_id === streamer.id &&
           s.transport.callback === callbackUrl &&
-          (s.status === "enabled" || s.status === "webhook_callback_verification_pending")
+          s.status !== "notification_failures_exceeded"
         );
 
         if (!alreadyExists) {
           try {
             await axios.post("https://api.twitch.tv/helix/eventsub/subscriptions", {
-              type,
-              version,
-              condition: { broadcaster_user_id: streamer.id },
+              type, version: "1", condition: { broadcaster_user_id: streamer.id },
               transport: { method: "webhook", callback: callbackUrl, secret: WEBHOOK_SECRET }
             }, { headers: { "Client-ID": TWITCH_CLIENT_ID, Authorization: `Bearer ${appAccessToken}` } });
-            console.log(`✅ Subscribed: ${type} (v${version}) for ${streamer.login}`);
+            console.log(`✅ Subscribed: ${type} for ${streamer.login}`);
           } catch (err) {
             if (err.response?.status === 409) {
               console.log(`ℹ️ ${type} for ${streamer.login} already exists.`);
             } else {
-              console.error(`❌ Sub Error (${type} for ${streamer.login}):`, err.response?.data || err.message);
+              console.error(`❌ Sub Error (${type}):`, err.response?.data || err.message);
             }
           }
         }
@@ -365,6 +527,7 @@ async function syncEventSub() {
 
 app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
 
+// --- Эндпоинты для поддержания активности (Anti-Sleep) ---
 app.get("/", (req, res) => res.send("🤖 Stream Monitor is running!"));
 app.get("/ping", (req, res) => res.status(200).json({ status: "ok", time: new Date().toISOString() }));
 
@@ -372,45 +535,27 @@ app.post("/api/twitch/webhook", (req, res) => {
   const signature = req.headers["twitch-eventsub-message-signature"];
   const messageId = req.headers["twitch-eventsub-message-id"];
   const timestamp = req.headers["twitch-eventsub-message-timestamp"];
-  const messageType = req.headers["twitch-eventsub-message-type"];
 
-  if (!signature || ! messageId || !timestamp || !req.rawBody) {
-    return res.sendStatus(400);
-  }
+  if (!signature || !req.rawBody) return res.sendStatus(400);
 
-  // ИСПРАВЛЕНО: Передаем Buffer напрямую без конкатенации со строками, чтобы кириллица и эмодзи не ломали HMAC
   const hmac = crypto.createHmac("sha256", WEBHOOK_SECRET)
-    .update(messageId)
-    .update(timestamp)
-    .update(req.rawBody)
+    .update(messageId + timestamp + req.rawBody)
     .digest("hex");
 
   if (`sha256=${hmac}` !== signature) {
-    console.warn("⚠️ Invalid Webhook Signature! Check TWITCH_WEBHOOK_SECRET.");
+    console.warn("⚠️ Invalid Webhook Signature");
     return res.sendStatus(403);
   }
 
-  // Верификация вебхука при создании подписки
-  if (messageType === "webhook_callback_verification") {
-    console.log(`✅ Webhook Verified for ${req.body.subscription?.type}!`);
-    return res.status(200).type("text/plain").send(req.body.challenge);
-  }
-
-  // Защита от дублей (если Twitch прислал ретрай)
-  if (processedMessages.has(messageId)) {
-    return res.sendStatus(200);
-  }
-  processedMessages.add(messageId);
-  if (processedMessages.size > 500) {
-    const firstItem = processedMessages.values().next().value;
-    processedMessages.delete(firstItem);
+  if (req.headers["twitch-eventsub-message-type"] === "webhook_callback_verification") {
+    console.log("✅ Webhook Verified!");
+    return res.send(req.body.challenge);
   }
 
   const { subscription, event } = req.body;
-  const streamer = monitoredStreamers.find(s => s.id === event?.broadcaster_user_id);
+  const streamer = monitoredStreamers.find(s => s.id === event.broadcaster_user_id);
 
-  if (streamer && subscription) {
-    console.log(`⚡ [WEBHOOK] Event ${subscription.type} received for ${streamer.login}`);
+  if (streamer) {
     if (subscription.type === "stream.online") {
       if (streamer.status === "offline") {
         streamer.status = "online";
@@ -419,9 +564,6 @@ app.post("/api/twitch/webhook", (req, res) => {
     } else if (subscription.type === "stream.offline") {
       streamer.status = "offline";
     } else if (subscription.type === "channel.update") {
-      // Обновляем кеш заголовка, чтобы поллинг не дублировал уведомление
-      streamer.lastTitle = event.title;
-      streamer.lastCategory = event.category_name;
       notifyUpdate(event);
     }
   }
@@ -455,7 +597,7 @@ function notifyUpdate(event) {
   const title = event.title;
   const category = event.category_name;
   
-  console.log(`📝 [UPDATE] ${login} updated stream info: ${title} (${category})`);
+  console.log(`📝 [UPDATE] ${login} updated stream info.`);
   
   if (bot && TELEGRAM_CHAT_ID) {
     const message = `📝 ${login} updated stream info:\n\n` +
@@ -475,39 +617,15 @@ async function pollTwitch() {
     const res = await axios.get(`https://api.twitch.tv/helix/streams?user_login=${logins}`, {
       headers: { "Client-ID": TWITCH_CLIENT_ID, Authorization: `Bearer ${appAccessToken}` },
     });
-    
-    const liveStreamsMap = new Map(res.data.data.map(s => [s.user_id, s]));
+    const liveIds = new Set(res.data.data.map(s => s.user_id));
     
     monitoredStreamers.forEach(s => {
-      const streamData = liveStreamsMap.get(s.id);
-      const isNowOnline = Boolean(streamData);
-
+      const isNowOnline = liveIds.has(s.id);
       if (isNowOnline && s.status === "offline") {
         s.status = "online";
-        s.lastTitle = streamData.title;
-        s.lastCategory = streamData.game_name;
         notifyLive(s);
       } else if (!isNowOnline && s.status === "online") {
         s.status = "offline";
-      } else if (isNowOnline && s.status === "online") {
-        // Запасная проверка смены названия во время стрима, если вебхук вдруг не дошел
-        const currentTitle = streamData.title;
-        const currentCategory = streamData.game_name;
-        if (
-          (s.lastTitle !== null && s.lastTitle !== currentTitle) ||
-          (s.lastCategory !== null && s.lastCategory !== currentCategory)
-        ) {
-          s.lastTitle = currentTitle;
-          s.lastCategory = currentCategory;
-          notifyUpdate({
-            broadcaster_user_login: s.login,
-            title: currentTitle,
-            category_name: currentCategory
-          });
-        } else if (s.lastTitle === null) {
-          s.lastTitle = currentTitle;
-          s.lastCategory = currentCategory;
-        }
       }
     });
   } catch (err) {
@@ -527,7 +645,6 @@ loadStreamers().then(() => {
   getAppAccessToken().then(async () => {
     httpServer.listen(PORT, "0.0.0.0", async () => {
       console.log(`🚀 Server running on port ${PORT}`);
-      console.log(`🌐 External URL: ${APP_URL || "NOT SET"}`);
       
       startBot();
       setInterval(pollTwitch, 30000);
@@ -536,6 +653,7 @@ loadStreamers().then(() => {
         console.log("📡 Syncing Webhooks...");
         await syncEventSub();
 
+        // Дополнительный self-ping каждые 10 минут через внешний роутер Render
         setInterval(() => {
           axios.get(`${APP_URL}/ping`).catch(() => {});
         }, 10 * 60 * 1000);

@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "start": "node index.js"
+    "start": "node launcher.js",
+    "start:twitch": "node index.js",
+    "test": "node --test tests/launcher.test.js",
+    "test:python": "python -m unittest discover -s tests -p \"test_*.py\""
   },
   "dependencies": {
     "axios": "^1.7.0",

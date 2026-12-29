@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: twitch-and-model-checker
+    runtime: docker
+    plan: free
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /ping
+    envVars:
+      - key: TWITCH_CLIENT_ID
+        sync: false
+      - key: TWITCH_CLIENT_SECRET
+        sync: false
+      - key: TWITCH_WEBHOOK_SECRET
+        generateValue: true
+      - key: TWITCH_TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TWITCH_TELEGRAM_CHAT_ID
+        sync: false
+      - key: MODEL_CHECKER_BOT_TOKEN
+        sync: false
+      - key: MODEL_CHECKER_ALLOWED_USER_IDS
+        sync: false
+      - key: MODEL_PROVIDERS
+        value: xingchi
+      - key: XINGCHI_BASE_URL
+        value: https://api.xingchiapi.com/v1
+      - key: XINGCHI_API_KEY
+        sync: false

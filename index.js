@@ -13,9 +13,9 @@ const io = new Server(httpServer, { cors: { origin: "*" } });
 const PORT = process.env.PORT || 3000;
 const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID;
 const TWITCH_CLIENT_SECRET = process.env.TWITCH_CLIENT_SECRET;
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
-const APP_URL = process.env.APP_URL?.replace(/\/$/, ""); // Убираем слэш на конце, если есть
+const TELEGRAM_BOT_TOKEN = (process.env.TWITCH_TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN)?.trim();
+const TELEGRAM_CHAT_ID = process.env.TWITCH_TELEGRAM_CHAT_ID || process.env.TELEGRAM_CHAT_ID;
+const APP_URL = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL)?.replace(/\/$/, "");
 const WEBHOOK_SECRET = process.env.TWITCH_WEBHOOK_SECRET || "super_secret_key_123";
 
 // Настройки для GitHub Gist
@@ -26,7 +26,8 @@ const GIST_FILENAME = "streamers.json";
 // --- State & Storage ---
 let monitoredStreamers = [];
 let appAccessToken = null;
-let isBotActive = true;
+let isShuttingDown = false;
+const backgroundIntervals = [];
 
 // Загрузка стримеров из GitHub Gist
 async function loadStreamers() {
@@ -398,18 +399,24 @@ async function startBot() {
     await bot.launch({ dropPendingUpdates: true });
     console.log("✅ Telegram Bot launched!");
   } catch (err) {
-    if (err.message?.includes("409")) {
-      console.warn("⚠️ Bot Conflict: Another instance is running.");
-      isBotActive = false;
-    } else {
-      console.error("❌ Bot launch error:", err.message);
-    }
+    console.error("❌ Twitch Telegram bot stopped:", err.response?.description || err.name);
+    shutdown("BOT_ERROR", 1);
   }
 }
 
 // Корректная остановка бота при перезапуске контейнера Render
-process.once("SIGINT", () => bot && isBotActive && bot.stop("SIGINT"));
-process.once("SIGTERM", () => bot && isBotActive && bot.stop("SIGTERM"));
+function shutdown(signal, exitCode = 0) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  backgroundIntervals.forEach(clearInterval);
+  try { bot?.stop(signal); } catch { /* Polling may not have started yet. */ }
+  io.close();
+  httpServer.close(() => process.exit(exitCode));
+  setTimeout(() => process.exit(exitCode), 5000).unref();
+}
+
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));
 
 // --- Twitch Logic ---
 async function getAppAccessToken() {
@@ -643,20 +650,22 @@ app.get("/api/streamers", (req, res) => res.json(monitoredStreamers));
 // --- Запуск сервера ---
 loadStreamers().then(() => {
   getAppAccessToken().then(async () => {
+    if (isShuttingDown) return;
     httpServer.listen(PORT, "0.0.0.0", async () => {
       console.log(`🚀 Server running on port ${PORT}`);
       
       startBot();
-      setInterval(pollTwitch, 30000);
+      backgroundIntervals.push(setInterval(pollTwitch, 30000));
       
       if (APP_URL) {
         console.log("📡 Syncing Webhooks...");
         await syncEventSub();
 
         // Дополнительный self-ping каждые 10 минут через внешний роутер Render
-        setInterval(() => {
+        if (isShuttingDown) return;
+        backgroundIntervals.push(setInterval(() => {
           axios.get(`${APP_URL}/ping`).catch(() => {});
-        }, 10 * 60 * 1000);
+        }, 10 * 60 * 1000));
       }
     });
   });

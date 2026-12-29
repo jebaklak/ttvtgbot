@@ -4,11 +4,12 @@ import asyncio
 import logging
 import os
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from telegram import BotCommand, Update
 from telegram.error import Conflict, InvalidToken, TelegramError
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from test_models import DELAY_BETWEEN_MODELS, check_model, load_providers, redact_secrets
 
@@ -22,9 +23,12 @@ HELP = (
     "/check — проверить всех настроенных провайдеров\n"
     "/check xingchi — проверить одного провайдера\n"
     "/check xingchi gpt-6 — проверить одну модель\n"
+    "/track — добавить модель в отслеживание (выбор цифрами)\n"
+    "/untrack — удалить модель из отслеживания (выбор цифрами)\n"
+    "/tracking — ваш список отслеживания\n"
     "/interval [минуты] — посмотреть или изменить интервал автопроверок\n"
     "/status — ход проверки\n"
-    "/cancel — отменить проверку\n"
+    "/cancel — отменить выбор или текущую проверку\n"
     "/id — ваш Telegram User ID\n\n"
     "Проверка выполняет реальные короткие запросы и может расходовать баланс API. "
     "Результаты относятся только к указанному API-ключу и выбранному API-методу."
@@ -47,6 +51,13 @@ def parse_check_interval(raw):
     return int(value)
 
 
+@dataclass(frozen=True)
+class TrackingSelection:
+    action: str
+    options: tuple[str, ...]
+    provider_id: str | None = None
+
+
 class ProviderBot:
     def __init__(self, providers, allowed_user_ids, token="", interval_minutes=DEFAULT_INTERVAL_MINUTES):
         self.providers = providers
@@ -59,6 +70,10 @@ class ProviderBot:
         self.interval_minutes = interval_minutes
         self.start_lock = asyncio.Lock()
         self.auto_job = None
+        # A present but empty set means tracking mode with no active subscriptions.
+        # Users who have never enabled tracking retain the original full auto-reports.
+        self.tracked_models = {}
+        self.tracking_selections = {}
 
     def text_chunks(self, text):
         text = redact_secrets(text, self.secrets)
@@ -70,17 +85,34 @@ class ProviderBot:
         for chunk in self.text_chunks(text):
             await message.reply_text(chunk)
 
-    async def send_report(self, message, bot, text):
+    async def send_private(self, bot, user_id, text):
+        try:
+            for chunk in self.text_chunks(text):
+                await bot.send_message(chat_id=user_id, text=chunk)
+        except TelegramError as error:
+            # A blocked/unstarted chat must not stop delivery to other users.
+            LOGGER.warning("Не удалось отправить автоуведомление пользователю %s: %s", user_id, type(error).__name__)
+
+    async def send_report(self, message, bot, text, *, user_ids=None):
         if message is not None:
             await self.send_text(message, text)
             return
-        for user_id in sorted(self.allowed_user_ids):
-            try:
-                for chunk in self.text_chunks(text):
-                    await bot.send_message(chat_id=user_id, text=chunk)
-            except TelegramError as error:
-                # A blocked/unstarted chat must not stop delivery to other users.
-                LOGGER.warning("Не удалось отправить автоотчёт пользователю %s: %s", user_id, type(error).__name__)
+        recipients = self.allowed_user_ids if user_ids is None else self.allowed_user_ids.intersection(user_ids)
+        for user_id in sorted(recipients):
+            # A user may have enabled tracking while this batch was running.
+            if user_id not in self.tracked_models:
+                await self.send_private(bot, user_id, text)
+
+    async def notify_tracked_online(self, bot, provider_id, model, subscriptions):
+        pair = (provider_id, model)
+        stamp = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+        text = f"✅ {provider_id} / {model} — OK\nМодель отвечает на запросы.\n{stamp}"
+        for user_id, pairs in sorted(subscriptions.items()):
+            # Check both the batch snapshot and current subscriptions: removing a
+            # model during a slow request must suppress its pending notification.
+            if (user_id in self.allowed_user_ids and pair in pairs
+                    and pair in self.tracked_models.get(user_id, set())):
+                await self.send_private(bot, user_id, text)
 
     def schedule_checks(self, job_queue, interval_minutes=None):
         minutes = self.interval_minutes if interval_minutes is None else interval_minutes
@@ -98,12 +130,15 @@ class ProviderBot:
         self.auto_job = job
         self.interval_minutes = minutes
 
-    def start_check(self, context, plan, *, message=None, update=None, skipped=()):
+    def start_check(self, context, plan, *, message=None, update=None, skipped=(), report_users=None, subscriptions=None):
         self.cancel_event = threading.Event()
         self.owner_id = update.effective_user.id if update is not None else None
         self.progress = f"Проверено: 0/{len(plan)}"
         self.task = context.application.create_task(
-            self.run_checks(message, plan, bot=context.bot, skipped=skipped), update=update,
+            self.run_checks(
+                message, plan, bot=context.bot, skipped=skipped,
+                report_users=report_users, subscriptions=subscriptions,
+            ), update=update,
         )
 
     async def scheduled_check(self, context: ContextTypes.DEFAULT_TYPE):
@@ -118,9 +153,22 @@ class ProviderBot:
             if not ready:
                 LOGGER.warning("Автопроверка пропущена: не заданы API-ключи провайдеров")
                 return
-            plan = [(provider, model) for provider in ready for model in provider.models]
+            report_users = self.allowed_user_ids.difference(self.tracked_models)
+            subscriptions = {
+                user_id: frozenset(self.tracked_models[user_id])
+                for user_id in self.allowed_user_ids if user_id in self.tracked_models
+            }
+            targets = {pair for pairs in subscriptions.values() for pair in pairs}
+            # Check a pair only once per interval, even if several users watch it
+            # or a full auto-report also needs the same result.
+            plan = [
+                (provider, model) for provider in ready for model in provider.models
+                if report_users or (provider.id, model) in targets
+            ]
+            if not plan:
+                return
             skipped = [provider.id for provider in self.providers.values() if not provider.api_key]
-            self.start_check(context, plan, skipped=skipped)
+            self.start_check(context, plan, skipped=skipped, report_users=report_users, subscriptions=subscriptions)
 
     async def authorize(self, update):
         if update.effective_chat.type != "private":
@@ -135,11 +183,17 @@ class ProviderBot:
         return True
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        self.tracking_selections.pop(update.effective_user.id, None)
         await update.effective_message.reply_text(
             f"Автопроверка каждые {self.interval_minutes} мин., начиная через этот интервал после запуска.\n"
-            "Автоотчёты приходят в личку пользователям из MODEL_CHECKER_ALLOWED_USER_IDS. "
+            "Без отслеживания приходят общие автоотчёты. После /track для вас остаются только "
+            "уведомления об OK выбранных моделей при каждой успешной автопроверке. "
+            "После удаления последней модели автоуведомлений не будет. "
+            "Ручной /check всегда присылает полный результат.\n"
+            "Уведомления доступны пользователям из MODEL_CHECKER_ALLOWED_USER_IDS. "
             "Для получения сообщений сначала нажмите /start у этого бота.\n"
-            f"Интервал хранится в памяти: после перезапуска снова {DEFAULT_INTERVAL_MINUTES} мин.\n\n" + HELP
+            f"Интервал и список отслеживания хранятся в памяти: после перезапуска снова "
+            f"{DEFAULT_INTERVAL_MINUTES} мин. и общие автоотчёты.\n\n" + HELP
         )
 
     async def id_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -174,6 +228,123 @@ class ProviderBot:
         text = "\n\n".join(f"{provider.id}:\n" + "\n".join(provider.models) for provider in selected)
         await self.send_text(update.effective_message, "Настроенные модели (доступ проверяет /check):\n\n" + text)
 
+    async def begin_tracking_selection(self, update, context, action):
+        if not await self.authorize(update):
+            return
+        user_id = update.effective_user.id
+        self.tracking_selections.pop(user_id, None)
+        command = "/track" if action == "add" else "/untrack"
+        if context.args:
+            await update.effective_message.reply_text(f"Вызовите {command} без аргументов, затем выбирайте номера из списков.")
+            return
+        pairs = self.tracked_models.get(user_id, set())
+        if action == "remove":
+            options = tuple(provider_id for provider_id in self.providers if any(pair[0] == provider_id for pair in pairs))
+        else:
+            options = tuple(self.providers)
+        if not options:
+            await update.effective_message.reply_text("Список отслеживания пуст. Добавить модель: /track")
+            return
+        self.tracking_selections[user_id] = TrackingSelection(action, options)
+        label = "Добавление в отслеживание" if action == "add" else "Удаление из отслеживания"
+        lines = [f"{label}. Выберите провайдера:"]
+        for number, provider_id in enumerate(options, 1):
+            provider = self.providers[provider_id]
+            note = f" (не задан {provider.key_env})" if not provider.api_key else ""
+            lines.append(f"{number}. {provider_id}{note}")
+        lines.append("Отправьте номер провайдера. Отмена: /cancel")
+        await self.send_text(update.effective_message, "\n".join(lines))
+
+    async def track_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self.begin_tracking_selection(update, context, "add")
+
+    async def untrack_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self.begin_tracking_selection(update, context, "remove")
+
+    async def tracking_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.authorize(update):
+            return
+        user_id = update.effective_user.id
+        pairs = self.tracked_models.get(user_id, set())
+        if user_id not in self.tracked_models:
+            text = "Отслеживание не включено: вы получаете общие автоотчёты. Добавить модель: /track"
+        elif not pairs:
+            text = "Список отслеживания пуст. Автоуведомлений не будет. Добавить модель: /track"
+        else:
+            lines = [f"Ваше отслеживание (каждые {self.interval_minutes} мин.):"]
+            lines.extend(f"{number}. {provider_id} / {model}" for number, (provider_id, model) in enumerate(sorted(pairs), 1))
+            lines.append("Уведомления только об OK при каждой успешной автопроверке. Удалить: /untrack")
+            text = "\n".join(lines)
+        await self.send_text(update.effective_message, text + "\nСписок хранится до перезапуска бота.")
+
+    async def tracking_selection_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = update.effective_user.id
+        selection = self.tracking_selections.get(user_id)
+        if selection is None or not await self.authorize(update):
+            return
+        # Use the exact displayed options, so model numbers stay stable throughout
+        # the conversation and arbitrary model/provider names cannot be injected.
+        options = {str(number): option for number, option in enumerate(selection.options, 1)}
+        choice = options.get(update.effective_message.text.strip())
+        if choice is None:
+            await update.effective_message.reply_text(f"Отправьте номер от 1 до {len(options)} из списка. Отмена: /cancel")
+            return
+        pairs = self.tracked_models.get(user_id, set())
+        if selection.provider_id is None:
+            provider = self.providers.get(choice)
+            if provider is None:
+                self.tracking_selections.pop(user_id, None)
+                await update.effective_message.reply_text("Провайдер больше не настроен. Начните выбор заново.")
+                return
+            if selection.action == "add":
+                if not provider.api_key:
+                    await self.send_text(update.effective_message, f"Не задан {provider.key_env}. Выберите другого провайдера или /cancel.")
+                    return
+                models = provider.models
+            else:
+                models = tuple(model for model in provider.models if (choice, model) in pairs)
+            if not models:
+                await update.effective_message.reply_text("Нет моделей для выбора. Выберите другого провайдера или /cancel.")
+                return
+            self.tracking_selections[user_id] = TrackingSelection(selection.action, models, provider_id=choice)
+            label = "Настроенные модели" if selection.action == "add" else "Ваши отслеживаемые модели"
+            lines = [f"{label} у {choice}:"]
+            for number, model in enumerate(models, 1):
+                note = " (уже отслеживается)" if selection.action == "add" and (choice, model) in pairs else ""
+                lines.append(f"{number}. {model}{note}")
+            lines.append("Отправьте номер модели. Отмена: /cancel")
+            if selection.action == "add":
+                lines.append("Наличие в списке не гарантирует доступ: он проверяется запросом к модели по расписанию.")
+            await self.send_text(update.effective_message, "\n".join(lines))
+            return
+
+        pair = (selection.provider_id, choice)
+        self.tracking_selections.pop(user_id, None)
+        if selection.action == "add":
+            provider = self.providers.get(selection.provider_id)
+            if provider is None or not provider.api_key or choice not in provider.models:
+                await update.effective_message.reply_text("Настройки провайдера изменились. Повторите /track.")
+                return
+            pairs = self.tracked_models.setdefault(user_id, set())
+            if pair in pairs:
+                await self.send_text(update.effective_message, f"{pair[0]} / {pair[1]} уже отслеживается. Список: /tracking")
+                return
+            pairs.add(pair)
+            text = (
+                f"Добавлено: {pair[0]} / {pair[1]}.\nПроверка каждые {self.interval_minutes} мин. "
+                "по /interval. Сообщение только при OK, при каждой успешной автопроверке.\n"
+                "Для вас общие автоотчёты заменены отслеживанием. Ручной /check сохранён."
+            )
+        else:
+            if pair not in pairs:
+                await update.effective_message.reply_text("Эта модель уже удалена из отслеживания. Список: /tracking")
+                return
+            pairs.remove(pair)
+            text = f"Удалено из отслеживания: {pair[0]} / {pair[1]}."
+            if not pairs:
+                text += "\nСписок пуст: автоуведомлений больше не будет. Добавить: /track"
+        await self.send_text(update.effective_message, text + "\nСписок хранится до перезапуска бота.")
+
     async def check_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.authorize(update):
             return
@@ -202,7 +373,7 @@ class ProviderBot:
             await self.send_text(update.effective_message, text)
             self.start_check(context, plan, message=update.effective_message, update=update, skipped=skipped)
 
-    async def run_checks(self, message, plan, *, bot=None, skipped=()):
+    async def run_checks(self, message, plan, *, bot=None, skipped=(), report_users=None, subscriptions=None):
         results = []
         try:
             for provider, model in plan:
@@ -216,6 +387,8 @@ class ProviderBot:
                     "provider": provider.id, "model": model, "status": status,
                     "details": redact_secrets(details, self.secrets),
                 })
+                if subscriptions is not None and status == "WORKING" and not self.cancel_event.is_set():
+                    await self.notify_tracked_online(bot, provider.id, model, subscriptions)
                 if len(results) < len(plan):
                     await asyncio.to_thread(self.cancel_event.wait, DELAY_BETWEEN_MODELS)
             working = sum(row["status"] == "WORKING" for row in results)
@@ -236,7 +409,7 @@ class ProviderBot:
                 lines.append(f"{symbol} {row['provider']} / {row['model']}: {row['status']}")
                 if row["status"] != "WORKING":
                     lines.append("  " + row["details"])
-            await self.send_report(message, bot, "\n".join(lines))
+            await self.send_report(message, bot, "\n".join(lines), user_ids=report_users)
         except asyncio.CancelledError:
             self.cancel_event.set()
             raise
@@ -245,7 +418,7 @@ class ProviderBot:
             self.progress = "Проверка прервана из-за внутренней ошибки. Повторите /check."
             LOGGER.error("Ошибка проверки: %s", type(error).__name__)
             try:
-                await self.send_report(message, bot, self.progress)
+                await self.send_report(message, bot, self.progress, user_ids=report_users)
             except TelegramError:
                 LOGGER.error("Не удалось отправить сообщение о завершении проверки")
         finally:
@@ -285,6 +458,12 @@ class ProviderBot:
     async def cancel_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.authorize(update):
             return
+        if self.tracking_selections.pop(update.effective_user.id, None) is not None:
+            await update.effective_message.reply_text(
+                "Выбор отменён. Список отслеживания не изменён.\n"
+                "Если нужно остановить текущую проверку, отправьте /cancel ещё раз."
+            )
+            return
         if self.task is None or self.task.done():
             await update.effective_message.reply_text("Сейчас нет активной проверки.")
         elif self.owner_id is not None and update.effective_user.id != self.owner_id:
@@ -302,6 +481,7 @@ async def set_commands(application):
         ("start", "Помощь"), ("providers", "Провайдеры"), ("models", "Настроенные модели"),
         ("check", "Проверить доступ"), ("status", "Ход проверки"), ("cancel", "Отменить проверку"),
         ("interval", "Интервал автопроверок"),
+        ("track", "Отслеживать модель"), ("untrack", "Убрать из отслеживания"), ("tracking", "Моё отслеживание"),
         ("id", "Ваш Telegram User ID"),
     ]
     await application.bot.set_my_commands([BotCommand(command, text) for command, text in commands])
@@ -343,8 +523,10 @@ def main():
             ("providers", checker.providers_command), ("models", checker.models_command),
             ("check", checker.check_command), ("status", checker.status_command), ("cancel", checker.cancel_command),
             ("interval", checker.interval_command),
+            ("track", checker.track_command), ("untrack", checker.untrack_command), ("tracking", checker.tracking_command),
         ):
             application.add_handler(CommandHandler(command, handler))
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, checker.tracking_selection_message))
         application.add_error_handler(on_error)
         LOGGER.info("Запускается отдельный бот проверки провайдеров")
         application.run_polling(drop_pending_updates=True, allowed_updates=["message"], bootstrap_retries=0)

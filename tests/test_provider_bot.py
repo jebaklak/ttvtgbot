@@ -29,8 +29,12 @@ class UtilityTests(unittest.TestCase):
 
 class BotTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        clock = patch("provider_bot.monotonic", return_value=0)
+        self.now = clock.start()
+        self.addCleanup(clock.stop)
         self.provider = Provider("xingchi", "https://example.test/v1", "private-test-api-key", ("gpt-6", "gpt-6-sol"))
         self.checker = ProviderBot({"xingchi": self.provider}, {123}, "private-test-bot-token")
+        self.now.return_value = 1800
         self.message = SimpleNamespace(reply_text=AsyncMock(), reply_document=AsyncMock())
         self.update = SimpleNamespace(
             effective_chat=SimpleNamespace(type="private"),
@@ -156,12 +160,15 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("30 мин.", self.message.reply_text.call_args.args[0])
 
     async def test_default_schedule_starts_after_thirty_minutes(self):
-        job_queue = self.context.application.job_queue
-        self.checker.schedule_checks(job_queue)
-        kwargs = job_queue.run_repeating.call_args.kwargs
-        self.assertEqual(kwargs["interval"], 1800)
-        self.assertEqual(kwargs["first"], 1800)
-        self.check_model.assert_not_called()
+        for minute in range(1, 30):
+            self.now.return_value = minute * 60
+            await self.checker.scheduled_check(self.context)
+        self.context.application.create_task.assert_not_called()
+        self.now.return_value = 1800
+        await self.checker.scheduled_check(self.context)
+        await self.checker.task
+        self.assertEqual(self.check_model.call_count, 2)
+        self.assertEqual(self.checker.global_due, 3600)
 
     async def test_initialization_keeps_commands_and_registers_schedule(self):
         application = self.context.application
@@ -169,7 +176,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         application.bot_data = {"checker": self.checker}
         await initialize_bot(application)
         names = {command.command for command in application.bot.set_my_commands.call_args.args[0]}
-        self.assertTrue({"start", "providers", "models", "check", "status", "cancel", "id", "interval", "track", "untrack", "tracking"} <= names)
+        self.assertTrue({"start", "providers", "models", "check", "status", "cancel", "id", "interval",
+                         "modelinterval", "track", "untrack", "tracking"} <= names)
         application.job_queue.run_repeating.assert_called_once()
 
     async def test_scheduled_check_broadcasts_to_allowed_users(self):
@@ -239,16 +247,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("30 мин.", self.message.reply_text.call_args.args[0])
         self.context.application.job_queue.run_repeating.assert_not_called()
 
-    async def test_interval_command_replaces_previous_job(self):
-        previous_job = Mock()
-        self.checker.auto_job = previous_job
+    async def test_interval_command_updates_global_deadline(self):
         self.context.args = ["15"]
         await self.checker.interval_command(self.update, self.context)
         self.assertEqual(self.checker.interval_minutes, 15)
-        previous_job.schedule_removal.assert_called_once()
-        kwargs = self.context.application.job_queue.run_repeating.call_args.kwargs
-        self.assertEqual(kwargs["interval"], 900)
-        self.assertEqual(kwargs["first"], 900)
+        self.assertEqual(self.checker.global_due, self.now.return_value + 900)
+        self.context.application.job_queue.run_repeating.assert_not_called()
         self.assertIn("снова 30 мин.", self.message.reply_text.call_args.args[0])
 
     async def test_invalid_interval_does_not_change_schedule(self):
@@ -264,7 +268,6 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_unsupported_interval_preserves_existing_job(self):
         previous_job = Mock()
         self.checker.auto_job = previous_job
-        self.context.application.job_queue.run_repeating.side_effect = OverflowError()
         self.context.args = ["999999999999999999999"]
         await self.checker.interval_command(self.update, self.context)
         self.assertEqual(self.checker.interval_minutes, 30)
@@ -290,15 +293,17 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         restarted = ProviderBot(self.checker.providers, self.checker.allowed_user_ids)
         self.assertEqual(restarted.interval_minutes, 30)
 
-    async def test_real_job_queue_replaces_job_without_duplicates(self):
+    async def test_real_job_queue_uses_one_minute_timer_across_interval_changes(self):
         job_queue = JobQueue()
         before = datetime.now(timezone.utc)
         self.checker.schedule_checks(job_queue)
-        self.assertEqual(self.checker.auto_job.job.trigger.interval, timedelta(minutes=30))
-        self.assertGreaterEqual(self.checker.auto_job.job.trigger.start_date, before + timedelta(minutes=30))
-        self.checker.schedule_checks(job_queue, 15)
+        self.assertEqual(self.checker.auto_job.job.trigger.interval, timedelta(minutes=1))
+        self.assertGreaterEqual(self.checker.auto_job.job.trigger.start_date, before + timedelta(minutes=1))
+        self.context.application.job_queue = job_queue
+        self.context.args = ["15"]
+        await self.checker.interval_command(self.update, self.context)
         self.assertEqual(len(job_queue.jobs()), 1)
-        self.assertEqual(self.checker.auto_job.job.trigger.interval, timedelta(minutes=15))
+        self.assertEqual(self.checker.interval_minutes, 15)
         self.checker.auto_job.schedule_removal()
 
     async def test_conflict_stops_polling_and_marks_fatal_error(self):

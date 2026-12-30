@@ -15,7 +15,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY index.js launcher.js provider_bot.py test_models.py ./
+COPY index.js launcher.js provider_bot.py checker_config.py test_models.py ./
 
 USER node
 EXPOSE 3000

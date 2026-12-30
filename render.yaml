@@ -21,6 +21,10 @@ services:
         sync: false
       - key: MODEL_CHECKER_ALLOWED_USER_IDS
         sync: false
+      - key: GIST_ID
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
       - key: MODEL_PROVIDERS
         value: xingchi
       - key: XINGCHI_BASE_URL

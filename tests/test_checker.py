@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from test_models import (
-    MODELS, Provider, check_model, extract_text, load_providers,
+    MODELS, ORIGINATOR, USER_AGENT, Provider, check_model, extract_text, load_providers,
     read_json_response, read_response,
 )
 
@@ -38,6 +38,14 @@ class ConfigTests(unittest.TestCase):
         example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
         models = next(line.split("=", 1)[1] for line in example.splitlines() if line.startswith("XINGCHI_MODELS="))
         self.assertEqual(models.split(","), MODELS)
+
+    def test_default_user_agent_and_originator_are_codex(self):
+        provider = load_providers({})["xingchi"]
+        self.assertEqual(provider.user_agent, "codex_cli_rs/0.180.0")
+        self.assertEqual(provider.originator, "codex_cli_rs")
+        overridden = load_providers({"MODEL_CHECK_USER_AGENT": "custom/1.0",
+                                     "MODEL_CHECK_ORIGINATOR": "custom_originator"})["xingchi"]
+        self.assertEqual((overridden.user_agent, overridden.originator), ("custom/1.0", "custom_originator"))
 
     def test_independent_provider_keys_and_models(self):
         providers = load_providers({
@@ -131,6 +139,10 @@ class RequestTests(unittest.TestCase):
         args, kwargs = self.post.call_args
         self.assertEqual(args[0], "https://example.test/v1/responses")
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer private-test-api-key")
+        self.assertEqual(kwargs["headers"]["User-Agent"], USER_AGENT)
+        self.assertEqual(kwargs["headers"]["originator"], ORIGINATOR)
+        self.assertEqual(kwargs["headers"]["User-Agent"], "codex_cli_rs/0.180.0")
+        self.assertEqual(kwargs["headers"]["originator"], "codex_cli_rs")
         self.assertEqual(kwargs["json"]["model"], "gpt-6")
         self.assertFalse(kwargs["json"]["store"])
         self.assertFalse(kwargs["allow_redirects"])

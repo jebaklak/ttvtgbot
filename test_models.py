@@ -12,7 +12,8 @@ import requests
 
 
 BASE_URL = "https://api.xingchiapi.com/v1"
-USER_AGENT = "opencode/2.6.7"
+ORIGINATOR = "codex_cli_rs"
+USER_AGENT = f"{ORIGINATOR}/0.180.0"
 DELAY_BETWEEN_MODELS = 1
 DELAY_BEFORE_RETRY = 2
 MAX_RETRIES = 3
@@ -38,6 +39,7 @@ class Provider:
     models: tuple[str, ...]
     api_type: str = "responses"
     user_agent: str = USER_AGENT
+    originator: str = ORIGINATOR
 
     @property
     def key_env(self):
@@ -77,6 +79,7 @@ def load_providers(environ=None):
             models=models,
             api_type=api_type,
             user_agent=env.get("MODEL_CHECK_USER_AGENT", USER_AGENT),
+            originator=env.get("MODEL_CHECK_ORIGINATOR", ORIGINATOR),
         )
     return providers
 
@@ -186,6 +189,7 @@ def check_model(model, provider=None, cancel_event=None):
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         "User-Agent": provider.user_agent,
+        "originator": provider.originator,
         "Connection": "close",
     }
     if provider.api_type == "responses":

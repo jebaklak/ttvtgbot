@@ -29,6 +29,7 @@ HELP = (
     "/providers — провайдеры, наличие ключей и модели\n"
     "/available [провайдер] — запросить доступные модели у API через GET /models\n"
     "/addprovider — добавить провайдера через бота\n"
+    "/editprovider — изменить модели, ключ, URL или тип API у провайдера из бота\n"
     "/delprovider — удалить провайдера, добавленного через бота\n"
     "/models [провайдер] — настроенные модели\n"
     "/check — проверить всех настроенных провайдеров\n"
@@ -88,6 +89,14 @@ class ProviderSetup:
     available_models: tuple[str, ...] | None = None
 
 
+@dataclass
+class ProviderEdit:
+    step: str
+    provider_id: str = ""
+    options: tuple[str, ...] = ()
+    available_models: tuple[str, ...] | None = None
+
+
 class ProviderBot:
     def __init__(self, providers, allowed_user_ids, token="", interval_minutes=DEFAULT_INTERVAL_MINUTES, *, store=None):
         self.env_providers = dict(providers)
@@ -97,6 +106,7 @@ class ProviderBot:
         self.persisted_providers = {}
         self.unreadable_providers = {}
         self.provider_setups = {}
+        self.provider_edits = {}
         self.provider_deletions = {}
         self.refresh_secrets()
         self.task = None
@@ -147,6 +157,14 @@ class ProviderBot:
         setup = self.provider_setups.pop(user_id, None)
         if setup is not None:
             setup.api_key = ""
+
+    def clear_provider_edit(self, user_id):
+        self.provider_edits.pop(user_id, None)
+
+    def clear_provider_flows(self, user_id):
+        self.clear_provider_setup(user_id)
+        self.clear_provider_edit(user_id)
+        self.provider_deletions.pop(user_id, None)
 
     async def fetch_provider_models(self, provider):
         try:
@@ -357,15 +375,16 @@ class ProviderBot:
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_id = update.effective_user.id
         self.tracking_selections.pop(user_id, None)
-        self.clear_provider_setup(user_id)
-        self.provider_deletions.pop(user_id, None)
+        self.clear_provider_flows(user_id)
         await update.effective_message.reply_text(
             f"Общий интервал: {self.interval_minutes} мин.\n"
             "По умолчанию приходят полные автоотчёты. После /track бот сообщит о первом OK, "
             "затем только о потере доступа и восстановлении. После удаления последней модели "
             "уведомлений не будет. Ручной /check всегда показывает полный результат.\n"
             "Провайдеров из Render можно дополнить через /addprovider: после ввода ключа бот "
-            "запросит доступные модели через GET /models. При сохранении в Gist API-ключи шифруются.\n"
+            "запросит доступные модели через GET /models. Изменять модели, ключ, URL и тип API "
+            "добавленных через бота провайдеров можно через /editprovider. "
+            "При сохранении в Gist API-ключи шифруются.\n"
             f"{self.storage_note}\n\n" + HELP
         )
 
@@ -448,8 +467,7 @@ class ProviderBot:
             return
         user_id = update.effective_user.id
         self.tracking_selections.pop(user_id, None)
-        self.clear_provider_setup(user_id)
-        self.provider_deletions.pop(user_id, None)
+        self.clear_provider_flows(user_id)
         command, label = {
             "add": ("/track", "Добавление в отслеживание"),
             "remove": ("/untrack", "Удаление из отслеживания"),
@@ -517,8 +535,8 @@ class ProviderBot:
             originator=os.environ.get("MODEL_CHECK_ORIGINATOR", ORIGINATOR),
         )
 
-    def parse_discovered_models(self, setup, text):
-        available = setup.available_models or ()
+    def parse_discovered_models(self, available, text):
+        available = available or ()
         if text.lower() == "all":
             if len(available) > 200:
                 raise ValueError(
@@ -585,6 +603,369 @@ class ProviderBot:
             LOGGER.warning("Не удалось удалить сообщение с API-ключом; удалите его вручную")
             return False
 
+    def model_preview(self, models, limit=5):
+        preview = ", ".join(models[:limit])
+        if len(models) > limit:
+            preview += f" и ещё {len(models) - limit}"
+        return preview
+
+    def provider_edit_menu(self, stored):
+        return (
+            f"Провайдер {stored.id}:\n"
+            f"URL: {stored.base_url}\n"
+            f"Тип API: {stored.api_type}\n"
+            "API-ключ: задан (скрыт)\n"
+            f"Модели ({len(stored.models)}): {self.model_preview(stored.models)}\n\n"
+            "Что изменить?\n"
+            "1. Модели\n"
+            "2. API-ключ\n"
+            "3. URL\n"
+            "4. Тип API\n"
+            "Отправьте номер. Отмена: /cancel"
+        )
+
+    def provider_edit_prompt(self, edit):
+        stored = self.persisted_providers.get(edit.provider_id)
+        if edit.step == "menu" and stored is not None:
+            return self.provider_edit_menu(stored)
+        if edit.step == "models":
+            return (
+                "Выберите модели из списка выше.\n"
+                "Отправьте номера через запятую (например 1,3), all — все модели, "
+                "manual — ввести ID вручную.\nОтмена: /cancel"
+            )
+        if edit.step == "models_manual":
+            return (
+                "Отправьте новый список ID моделей через запятую, например gpt-6,model-2.\n"
+                "Список заменит текущие модели. Пробелы внутри ID недопустимы. Отмена: /cancel"
+            )
+        if edit.step == "api_key":
+            return (
+                f"Изменение API-ключа для {edit.provider_id}. "
+                "Отправьте новый ключ одним сообщением без пробелов.\n"
+                "Я попытаюсь удалить это сообщение из чата. Отмена: /cancel"
+            )
+        if edit.step == "base_url":
+            current = f"\nТекущий URL: {stored.base_url}" if stored is not None else ""
+            return (
+                f"Изменение URL для {edit.provider_id}.{current}\n"
+                "Отправьте новый базовый URL API, например https://openrouter.ai/api/v1.\n"
+                "Бот сам добавит /responses или /chat/completions. Отмена: /cancel"
+            )
+        if edit.step == "api_type":
+            current = f"\nТекущий тип API: {stored.api_type}" if stored is not None else ""
+            return (
+                f"Изменение типа API для {edit.provider_id}.{current}\n"
+                "Отправьте 1 для responses или 2 для chat_completions. Отмена: /cancel"
+            )
+        return "Начните редактирование заново: /editprovider"
+
+    async def restore_edit_provider(self, context, user_id, edit):
+        stored = self.persisted_providers.get(edit.provider_id)
+        if stored is not None:
+            return stored
+        self.clear_provider_edit(user_id)
+        await self.send_private(
+            context.bot, user_id,
+            "Провайдер больше не настроен. Начните заново: /editprovider",
+        )
+        return None
+
+    async def update_persisted_provider(self, context, user_id, edit, **changes):
+        if self.provider_edits.get(user_id) is not edit:
+            return None
+        stored = await self.restore_edit_provider(context, user_id, edit)
+        if stored is None:
+            return None
+        try:
+            updated = StoredProvider.create(
+                stored.id,
+                changes.get("base_url", stored.base_url),
+                changes.get("api_key", stored.api_key),
+                changes.get("models", stored.models),
+                changes.get("api_type", stored.api_type),
+            )
+        except ValueError as error:
+            await self.send_private(
+                context.bot, user_id, f"{error}\nПопробуйте ещё раз. Отмена: /cancel"
+            )
+            return None
+        self.persisted_providers[stored.id] = updated
+        self.clear_provider_edit(user_id)
+        self.refresh_providers()
+        await self.save_config()
+        return updated
+
+    async def begin_provider_models_edit(self, context, user_id, edit):
+        stored = await self.restore_edit_provider(context, user_id, edit)
+        if stored is None:
+            return
+        edit.step = "discovering"
+        await self.send_private(
+            context.bot, user_id,
+            redact_secrets(
+                f"Запрашиваю доступные модели: GET {stored.base_url}/models ...",
+                (stored.api_key,),
+            ),
+        )
+        provider = self.providers.get(stored.id) or self._provider_from_stored(stored)
+        models, error = await self.fetch_provider_models(provider)
+        if self.provider_edits.get(user_id) is not edit:
+            return
+        current = await self.restore_edit_provider(context, user_id, edit)
+        if current is None:
+            return
+        if error is not None:
+            edit.available_models = None
+            edit.step = "models_manual"
+            lines = [
+                f"Не удалось получить список доступных моделей: {error}",
+                f"Текущие модели ({len(current.models)}): {self.model_preview(current.models)}",
+                self.provider_edit_prompt(edit),
+            ]
+            await self.send_private(
+                context.bot, user_id,
+                redact_secrets("\n".join(lines), (current.api_key,)),
+            )
+            return
+        edit.available_models = models
+        edit.step = "models"
+        lines = [f"Доступные модели ({len(models)}) из GET /models:"]
+        lines.extend(
+            f"{number}. {model}" + (" (настроена)" if model in current.models else "")
+            for number, model in enumerate(models, 1)
+        )
+        lines.append(f"Текущие модели ({len(current.models)}): {self.model_preview(current.models)}")
+        lines.append("Наличие в списке не гарантирует доступ к генерации: его проверяет /check.")
+        lines.append(self.provider_edit_prompt(edit))
+        await self.send_private(
+            context.bot, user_id,
+            redact_secrets("\n".join(lines), (current.api_key,)),
+        )
+
+    async def complete_provider_models_edit(self, context, user_id, edit, models):
+        updated = await self.update_persisted_provider(context, user_id, edit, models=models)
+        if updated is None:
+            return
+        text = (
+            f"Провайдер {updated.id} обновлён: моделей — {len(updated.models)}, "
+            f"тип API — {updated.api_type}.\n"
+            f"Проверить: /check {updated.id}\n"
+        )
+        removed = sorted({
+            model for watches in self.tracked_models.values()
+            for provider_id, model in watches
+            if provider_id == updated.id and model not in updated.models
+        })
+        if removed:
+            text += (
+                "Отслеживаемые модели, которых больше нет в настройках, сохранены; "
+                "проверки по ним приостановлены: " + ", ".join(removed) + "\n"
+            )
+        await self.send_private(context.bot, user_id, text + self.storage_note)
+
+    async def edit_provider_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.can_edit_settings(update):
+            return
+        user_id = update.effective_user.id
+        if context.args:
+            await update.effective_message.reply_text(
+                "Вызовите /editprovider без аргументов, затем выберите провайдера. Отмена: /cancel"
+            )
+            return
+        self.tracking_selections.pop(user_id, None)
+        self.clear_provider_flows(user_id)
+        options = tuple(sorted(self.persisted_providers))
+        if not options:
+            text = (
+                "Нет провайдеров, добавленных через бота, для редактирования. "
+                "Добавить: /addprovider. Провайдеры из Render меняются в Render."
+            )
+            if self.unreadable_providers:
+                text += "\nНе удалось расшифровать: " + ", ".join(sorted(self.unreadable_providers)) + ". Удалить: /delprovider."
+            await update.effective_message.reply_text(text)
+            return
+        self.provider_edits[user_id] = ProviderEdit("provider", options=options)
+        lines = ["Редактирование провайдера. Выберите номер:"]
+        lines.extend(f"{number}. {provider_id}" for number, provider_id in enumerate(options, 1))
+        lines.append("Отправьте номер. Отмена: /cancel")
+        if self.unreadable_providers:
+            lines.append(
+                "Не удалось расшифровать (только удаление): "
+                + ", ".join(sorted(self.unreadable_providers)) + "; /delprovider"
+            )
+        await self.send_text(update.effective_message, "\n".join(lines))
+
+    async def provider_edit_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.can_edit_settings(update):
+            return
+        user_id = update.effective_user.id
+        edit = self.provider_edits.get(user_id)
+        if edit is None:
+            return
+        text = (update.effective_message.text or "").strip()
+        if edit.step == "discovering":
+            await update.effective_message.reply_text(
+                "Список моделей ещё запрашивается. Подождите или /cancel."
+            )
+            return
+        if edit.step == "provider":
+            choices = {str(number): provider_id for number, provider_id in enumerate(edit.options, 1)}
+            choice = choices.get(text)
+            if choice is None:
+                await update.effective_message.reply_text(
+                    f"Отправьте номер от 1 до {len(edit.options)} из списка. Отмена: /cancel"
+                )
+                return
+            stored = self.persisted_providers.get(choice)
+            if stored is None:
+                self.clear_provider_edit(user_id)
+                await update.effective_message.reply_text(
+                    "Провайдер больше не настроен. Начните заново: /editprovider"
+                )
+                return
+            edit.provider_id = choice
+            edit.step = "menu"
+            await self.send_text(update.effective_message, self.provider_edit_menu(stored))
+            return
+        if edit.step == "menu":
+            stored = await self.restore_edit_provider(context, user_id, edit)
+            if stored is None:
+                return
+            if text not in ("1", "2", "3", "4"):
+                await update.effective_message.reply_text(
+                    "Отправьте номер от 1 до 4 из меню. Отмена: /cancel"
+                )
+                return
+            if text == "1":
+                await self.begin_provider_models_edit(context, user_id, edit)
+                return
+            edit.step = {"2": "api_key", "3": "base_url", "4": "api_type"}[text]
+            await self.send_text(update.effective_message, self.provider_edit_prompt(edit))
+            return
+        stored = await self.restore_edit_provider(context, user_id, edit)
+        if stored is None:
+            return
+        if edit.step == "api_key":
+            deleted = await self.delete_secret_message(update.effective_message)
+            try:
+                api_key = validate_api_key(text)
+            except ValueError as error:
+                note = "" if deleted else "\nНе удалось удалить сообщение с ключом — удалите его вручную."
+                await self.send_private(
+                    context.bot, user_id,
+                    redact_secrets(
+                        f"{error}\nОтправьте ключ ещё раз. Отмена: /cancel{note}", (text,)
+                    ),
+                )
+                return
+            updated = await self.update_persisted_provider(
+                context, user_id, edit, api_key=api_key
+            )
+            if updated is None:
+                return
+            warning = (
+                "" if deleted
+                else "\n⚠️ Не удалось удалить сообщение с ключом — удалите его из чата вручную."
+            )
+            if self.store is None:
+                key_note = "Gist не настроен: новый ключ хранится только в памяти до перезапуска."
+            else:
+                key_note = (
+                    "Новый ключ зашифрован и сохраняется в Gist; "
+                    "при смене токена бота его нужно задать заново."
+                )
+            await self.send_private(
+                context.bot, user_id,
+                redact_secrets(
+                    f"API-ключ провайдера {updated.id} обновлён.\n"
+                    "URL, тип API и модели сохранены.\n"
+                    f"{key_note}\n"
+                    f"Проверить: /available {updated.id} или /check {updated.id}\n"
+                    f"{self.storage_note}{warning}",
+                    (api_key,),
+                ),
+            )
+            return
+        if edit.step == "base_url":
+            try:
+                base_url = validate_base_url(text)
+            except ValueError as error:
+                await update.effective_message.reply_text(
+                    f"{error}\n{self.provider_edit_prompt(edit)}"
+                )
+                return
+            updated = await self.update_persisted_provider(
+                context, user_id, edit, base_url=base_url
+            )
+            if updated is None:
+                return
+            await self.send_private(
+                context.bot, user_id,
+                f"URL провайдера {updated.id} обновлён: {updated.base_url}\n"
+                f"API-ключ, тип API и модели сохранены. Доступные модели: /available {updated.id}\n"
+                f"{self.storage_note}",
+            )
+            return
+        if edit.step == "api_type":
+            api_type = {"1": "responses", "2": "chat_completions"}.get(text.lower(), text)
+            try:
+                api_type = normalize_api_type(api_type)
+            except ValueError as error:
+                await update.effective_message.reply_text(
+                    f"{error}\n{self.provider_edit_prompt(edit)}"
+                )
+                return
+            updated = await self.update_persisted_provider(
+                context, user_id, edit, api_type=api_type
+            )
+            if updated is None:
+                return
+            await self.send_private(
+                context.bot, user_id,
+                f"Тип API провайдера {updated.id} изменён: {updated.api_type}.\n"
+                f"URL, ключ и модели сохранены. Проверить: /check {updated.id}\n"
+                f"{self.storage_note}",
+            )
+            return
+        if edit.step == "models":
+            if text.lower() in ("manual", "вручную"):
+                edit.step = "models_manual"
+                await self.send_private(
+                    context.bot, user_id,
+                    redact_secrets(
+                        f"Ручной ввод моделей. Текущие модели ({len(stored.models)}): "
+                        f"{self.model_preview(stored.models)}\n"
+                        f"{self.provider_edit_prompt(edit)}",
+                        (stored.api_key,),
+                    ),
+                )
+                return
+            try:
+                models = self.parse_discovered_models(edit.available_models, text)
+            except ValueError as error:
+                message = redact_secrets(
+                    f"{error}\n{self.provider_edit_prompt(edit)}", (stored.api_key,)
+                )
+                await self.send_private(context.bot, user_id, message)
+                return
+            await self.complete_provider_models_edit(context, user_id, edit, models)
+            return
+        if edit.step == "models_manual":
+            try:
+                models = parse_provider_models(text)
+            except ValueError as error:
+                await self.send_private(
+                    context.bot, user_id, f"{error}\nПопробуйте ещё раз. Отмена: /cancel"
+                )
+                return
+            await self.complete_provider_models_edit(context, user_id, edit, models)
+            return
+        self.clear_provider_edit(user_id)
+        await self.send_private(
+            context.bot, user_id, "Неизвестный шаг редактирования; начните заново: /editprovider"
+        )
+
     async def add_provider_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.can_edit_settings(update):
             return
@@ -595,8 +976,7 @@ class ProviderBot:
             )
             return
         self.tracking_selections.pop(user_id, None)
-        self.provider_deletions.pop(user_id, None)
-        self.clear_provider_setup(user_id)
+        self.clear_provider_flows(user_id)
         setup = ProviderSetup("id")
         self.provider_setups[user_id] = setup
         await update.effective_message.reply_text(self.provider_prompt(setup))
@@ -660,7 +1040,7 @@ class ProviderBot:
                 )
                 return
             try:
-                models = self.parse_discovered_models(setup, text)
+                models = self.parse_discovered_models(setup.available_models, text)
             except ValueError as error:
                 message = redact_secrets(
                     f"{error}\n{self.provider_prompt(setup)}", (setup.api_key,)
@@ -710,10 +1090,9 @@ class ProviderBot:
             )
             return
         self.tracking_selections.pop(user_id, None)
-        self.clear_provider_setup(user_id)
+        self.clear_provider_flows(user_id)
         options = tuple(sorted(set(self.persisted_providers) | set(self.unreadable_providers)))
         if not options:
-            self.provider_deletions.pop(user_id, None)
             await update.effective_message.reply_text(
                 "Нет провайдеров, добавленных через бота. Провайдеры из переменных Render удаляются только в Render."
             )
@@ -808,6 +1187,9 @@ class ProviderBot:
         user_id = update.effective_user.id
         if user_id in self.provider_setups:
             await self.provider_setup_message(update, context)
+            return
+        if user_id in self.provider_edits:
+            await self.provider_edit_message(update, context)
             return
         if user_id in self.provider_deletions:
             await self.provider_deletion_message(update, context)
@@ -985,8 +1367,7 @@ class ProviderBot:
             return
         user_id = update.effective_user.id
         self.tracking_selections.pop(user_id, None)
-        self.clear_provider_setup(user_id)
-        self.provider_deletions.pop(user_id, None)
+        self.clear_provider_flows(user_id)
         if not context.args:
             await update.effective_message.reply_text(
                 f"Общий интервал: {self.interval_minutes} мин. Изменить: /interval 15\n"
@@ -1025,6 +1406,13 @@ class ProviderBot:
                 "Если нужно остановить текущую проверку, отправьте /cancel ещё раз."
             )
             return
+        if user_id in self.provider_edits:
+            self.clear_provider_edit(user_id)
+            await update.effective_message.reply_text(
+                "Редактирование провайдера отменено. Настройки не изменены.\n"
+                "Если нужно остановить текущую проверку, отправьте /cancel ещё раз."
+            )
+            return
         if self.provider_deletions.pop(user_id, None) is not None:
             await update.effective_message.reply_text(
                 "Удаление провайдера отменено. Настройки не изменены.\n"
@@ -1052,7 +1440,8 @@ class ProviderBot:
 async def set_commands(application):
     commands = [
         ("start", "Помощь"), ("providers", "Провайдеры"), ("available", "Доступные модели API"),
-        ("addprovider", "Добавить провайдера"), ("delprovider", "Удалить провайдера бота"),
+        ("addprovider", "Добавить провайдера"), ("editprovider", "Изменить провайдера бота"),
+        ("delprovider", "Удалить провайдера бота"),
         ("models", "Настроенные модели"),
         ("check", "Проверить доступ"), ("status", "Ход проверки"), ("cancel", "Отменить проверку"),
         ("interval", "Общий интервал автопроверок"), ("modelinterval", "Интервал отдельной модели"),
@@ -1104,7 +1493,8 @@ def main():
         for command, handler in (
             ("start", checker.help_command), ("help", checker.help_command), ("id", checker.id_command),
             ("providers", checker.providers_command), ("available", checker.available_command),
-            ("addprovider", checker.add_provider_command), ("delprovider", checker.del_provider_command),
+            ("addprovider", checker.add_provider_command), ("editprovider", checker.edit_provider_command),
+            ("delprovider", checker.del_provider_command),
             ("models", checker.models_command),
             ("check", checker.check_command), ("status", checker.status_command), ("cancel", checker.cancel_command),
             ("interval", checker.interval_command), ("modelinterval", checker.model_interval_command),

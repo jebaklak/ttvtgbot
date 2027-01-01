@@ -228,9 +228,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         application.bot_data = {"checker": self.checker}
         await initialize_bot(application)
         names = {command.command for command in application.bot.set_my_commands.call_args.args[0]}
-        self.assertTrue({"start", "providers", "available", "addprovider", "delprovider", "models",
-                         "check", "status", "cancel", "id", "interval", "modelinterval",
-                         "track", "untrack", "tracking"} <= names)
+        self.assertTrue({"start", "providers", "available", "addprovider", "editprovider",
+                         "delprovider", "models", "check", "status", "cancel", "id", "interval",
+                         "modelinterval", "track", "untrack", "tracking"} <= names)
         application.job_queue.run_repeating.assert_called_once()
 
     async def test_scheduled_check_broadcasts_to_allowed_users(self):

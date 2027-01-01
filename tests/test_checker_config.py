@@ -325,6 +325,307 @@ class GistTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sk-or-secret-123", self.files[GIST_FILENAME]["content"])
         self.assertNotIn("sk-or-secret-123", messages)
 
+    async def test_edit_provider_models_discovers_selects_and_persists(self):
+        await self.restart()
+        await self.add_provider()
+        self.context.args = []
+        await self.checker.track_command(self.update, self.context)
+        await self.step("2")
+        await self.step("2")
+        self.assertIn(("openrouter", "model-x"), self.checker.tracked_models[self.user])
+        self.write.reset_mock()
+        self.fetch.reset_mock()
+        self.fetch.return_value = (("gpt-6", "model-x", "new-model"), None)
+        self.bot.send_message.reset_mock()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        prompt = self.update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("1. openrouter", prompt)
+        await self.step("9")
+        self.assertIn("от 1 до 1", self.update.effective_message.reply_text.call_args.args[0])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "provider")
+        await self.step("1")
+        menu = self.update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("URL: https://openrouter.ai/api/v1", menu)
+        self.assertIn("Тип API: chat_completions", menu)
+        self.assertIn("2. API-ключ", menu)
+        self.assertNotIn("sk-or-secret-123", menu)
+        await self.step("5")
+        self.assertIn("от 1 до 4", self.update.effective_message.reply_text.call_args.args[0])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "menu")
+        await self.step("1")
+        self.fetch.assert_called_once()
+        fetched = self.fetch.call_args.args[0]
+        self.assertEqual(
+            (fetched.id, fetched.base_url, fetched.api_key, fetched.api_type),
+            ("openrouter", "https://openrouter.ai/api/v1", "sk-or-secret-123", "chat_completions"),
+        )
+        discovery = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("1. gpt-6 (настроена)", discovery)
+        self.assertIn("2. model-x (настроена)", discovery)
+        self.assertIn("3. new-model", discovery)
+        self.assertNotIn("sk-or-secret-123", discovery)
+        self.assertEqual(self.checker.provider_edits[self.user].step, "models")
+        await self.step("4")
+        self.assertIn("от 1 до 3", self.bot.send_message.call_args.kwargs["text"])
+        self.write.assert_not_called()
+        await self.step("1,3")
+        self.write.assert_called_once()
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        provider = self.checker.providers["openrouter"]
+        self.assertEqual(provider.models, ("gpt-6", "new-model"))
+        self.assertEqual(
+            (provider.base_url, provider.api_type, provider.api_key),
+            ("https://openrouter.ai/api/v1", "chat_completions", "sk-or-secret-123"),
+        )
+        confirmation = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("openrouter обновлён", confirmation)
+        self.assertIn("model-x", confirmation)
+        self.assertNotIn("sk-or-secret-123", confirmation)
+        self.assertIn(("openrouter", "model-x"), self.checker.tracked_models[self.user])
+        raw = json.loads(self.files[GIST_FILENAME]["content"])
+        blob = raw["providers"]["openrouter"]
+        self.assertTrue(blob.startswith("v1:"))
+        for private in ("sk-or-secret-123", "new-model", "openrouter.ai"):
+            self.assertNotIn(private, blob)
+        self.write.reset_mock()
+        await self.restart()
+        self.write.assert_not_called()
+        restored = self.checker.providers["openrouter"]
+        self.assertEqual(
+            (restored.models, restored.api_key, restored.api_type),
+            (("gpt-6", "new-model"), "sk-or-secret-123", "chat_completions"),
+        )
+        self.assertIn(("openrouter", "model-x"), self.checker.tracked_models[self.user])
+
+    async def test_edit_provider_models_manual_mode_and_validation(self):
+        await self.restart()
+        await self.add_provider()
+        self.write.reset_mock()
+        self.bot.send_message.reset_mock()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.step("1")
+        self.assertEqual(self.checker.provider_edits[self.user].step, "models")
+        await self.step("missing")
+        self.assertIn("Нет в списке доступных моделей", self.bot.send_message.call_args.kwargs["text"])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "models")
+        await self.step("manual")
+        self.assertIn("Ручной ввод моделей", self.bot.send_message.call_args.kwargs["text"])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "models_manual")
+        await self.step("bad model")
+        self.assertIn("без пробелов", self.bot.send_message.call_args.kwargs["text"])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "models_manual")
+        self.write.assert_not_called()
+        await self.step("custom-one, custom-two")
+        self.write.assert_called_once()
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        provider = self.checker.providers["openrouter"]
+        self.assertEqual(provider.models, ("custom-one", "custom-two"))
+        self.assertEqual(provider.api_key, "sk-or-secret-123")
+
+    async def test_edit_provider_models_falls_back_to_manual_when_discovery_fails(self):
+        await self.restart()
+        await self.add_provider()
+        self.write.reset_mock()
+        self.bot.send_message.reset_mock()
+        self.fetch.reset_mock()
+        self.fetch.return_value = ((), "HTTP 404: sk-or-secret-123 missing")
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.step("1")
+        failure = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("Не удалось получить список доступных моделей", failure)
+        self.assertIn("HTTP 404", failure)
+        self.assertIn("[REDACTED]", failure)
+        self.assertNotIn("sk-or-secret-123", failure)
+        self.assertEqual(self.checker.provider_edits[self.user].step, "models_manual")
+        await self.step("m1, m2")
+        self.write.assert_called_once()
+        self.assertEqual(self.checker.providers["openrouter"].models, ("m1", "m2"))
+        self.assertNotIn(self.user, self.checker.provider_edits)
+
+    async def test_edit_provider_api_key_deletes_message_encrypts_and_redacts(self):
+        await self.restart()
+        await self.add_provider()
+        self.write.reset_mock()
+        self.bot.send_message.reset_mock()
+        old_blob = json.loads(self.files[GIST_FILENAME]["content"])["providers"]["openrouter"]
+        delete_before = self.update.effective_message.delete.await_count
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.step("2")
+        prompt = self.update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("API-ключа", prompt)
+        self.assertIn("без пробелов", prompt)
+        await self.step("bad key with spaces")
+        self.assertEqual(self.update.effective_message.delete.await_count, delete_before + 1)
+        error = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("без пробелов", error)
+        self.assertNotIn("bad key", error)
+        self.assertEqual(self.checker.provider_edits[self.user].step, "api_key")
+        self.write.assert_not_called()
+        new_key = "sk-or-new-secret-456"
+        await self.step(new_key)
+        self.assertEqual(self.update.effective_message.delete.await_count, delete_before + 2)
+        self.write.assert_called_once()
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        provider = self.checker.providers["openrouter"]
+        self.assertEqual(provider.api_key, new_key)
+        self.assertEqual(
+            (provider.base_url, provider.api_type, provider.models),
+            ("https://openrouter.ai/api/v1", "chat_completions", ("gpt-6", "model-x")),
+        )
+        self.assertIn(new_key, self.checker.secrets)
+        self.assertNotIn("sk-or-secret-123", self.checker.secrets)
+        confirmation = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("API-ключ", confirmation)
+        self.assertIn("обновлён", confirmation)
+        self.assertNotIn(new_key, confirmation)
+        self.assertNotIn("sk-or-secret-123", confirmation)
+        self.fetch.assert_called_once()
+        content = self.files[GIST_FILENAME]["content"]
+        self.assertNotIn(new_key, content)
+        self.assertNotIn("sk-or-secret-123", content)
+        self.assertNotEqual(json.loads(content)["providers"]["openrouter"], old_blob)
+        await self.restart()
+        self.assertEqual(self.checker.providers["openrouter"].api_key, new_key)
+
+    async def test_edit_provider_key_delete_failure_still_saves_and_warns(self):
+        await self.restart()
+        await self.add_provider()
+        self.write.reset_mock()
+        self.bot.send_message.reset_mock()
+        self.update.effective_message.delete.side_effect = TelegramError("cannot delete")
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.step("2")
+        with self.assertLogs("provider_bot", level="WARNING"):
+            await self.step("bad key with spaces")
+        self.assertIn("Не удалось удалить сообщение с ключом",
+                      self.bot.send_message.call_args.kwargs["text"])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "api_key")
+        with self.assertLogs("provider_bot", level="WARNING"):
+            await self.step("sk-or-new-secret-456")
+        self.assertIn("Не удалось удалить сообщение с ключом",
+                      self.bot.send_message.call_args.kwargs["text"])
+        self.write.assert_called_once()
+        self.assertEqual(self.checker.providers["openrouter"].api_key, "sk-or-new-secret-456")
+        messages = "\n".join(call.kwargs["text"] for call in self.bot.send_message.call_args_list)
+        self.assertNotIn("sk-or-new-secret-456", messages)
+        self.assertNotIn("bad key", messages)
+
+    async def test_edit_provider_url_and_api_type_validate_and_persist(self):
+        await self.restart()
+        await self.add_provider()
+        self.write.reset_mock()
+        self.bot.send_message.reset_mock()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.step("3")
+        prompt = self.update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Текущий URL: https://openrouter.ai/api/v1", prompt)
+        await self.step("ftp://bad")
+        self.assertIn("URL", self.update.effective_message.reply_text.call_args.args[0])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "base_url")
+        self.write.assert_not_called()
+        await self.step("https://new.example.test/api/")
+        self.write.assert_called_once()
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        provider = self.checker.providers["openrouter"]
+        self.assertEqual(provider.base_url, "https://new.example.test/api")
+        self.assertEqual(
+            (provider.api_type, provider.api_key, provider.models),
+            ("chat_completions", "sk-or-secret-123", ("gpt-6", "model-x")),
+        )
+        confirmation = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("https://new.example.test/api", confirmation)
+        self.assertNotIn("sk-or-secret-123", confirmation)
+        self.fetch.assert_called_once()
+        self.write.reset_mock()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.step("4")
+        prompt = self.update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Текущий тип API: chat_completions", prompt)
+        await self.step("3")
+        self.assertIn("Тип API", self.update.effective_message.reply_text.call_args.args[0])
+        self.assertEqual(self.checker.provider_edits[self.user].step, "api_type")
+        self.write.assert_not_called()
+        await self.step("1")
+        self.write.assert_called_once()
+        provider = self.checker.providers["openrouter"]
+        self.assertEqual(provider.api_type, "responses")
+        self.assertEqual(
+            (provider.base_url, provider.api_key, provider.models),
+            ("https://new.example.test/api", "sk-or-secret-123", ("gpt-6", "model-x")),
+        )
+        self.assertIn("responses", self.bot.send_message.call_args.kwargs["text"])
+        self.assertEqual(self.fetch.call_count, 1)
+        await self.restart()
+        restored = self.checker.providers["openrouter"]
+        self.assertEqual(
+            (restored.base_url, restored.api_type, restored.api_key, restored.models),
+            ("https://new.example.test/api", "responses", "sk-or-secret-123", ("gpt-6", "model-x")),
+        )
+
+    async def test_edit_provider_requires_bot_provider_access_and_cancel(self):
+        await self.restart()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        self.assertIn("Нет провайдеров", self.update.effective_message.reply_text.call_args.args[0])
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        await self.add_provider()
+        self.context.args = ["openrouter"]
+        await self.checker.edit_provider_command(self.update, self.context)
+        self.assertIn("без аргументов", self.update.effective_message.reply_text.call_args.args[0])
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        self.assertEqual(self.checker.provider_edits[self.user].step, "menu")
+        await self.checker.help_command(self.update, self.context)
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        self.assertIn("/editprovider", self.update.effective_message.reply_text.call_args.args[0])
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        await self.checker.cancel_command(self.update, self.context)
+        self.assertIn("Редактирование провайдера отменено",
+                      self.update.effective_message.reply_text.call_args.args[0])
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        self.update.effective_user.id = 999
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        self.assertNotIn(999, self.checker.provider_edits)
+        self.update.effective_user.id = self.user
+        self.update.effective_chat.type = "group"
+        await self.checker.edit_provider_command(self.update, self.context)
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        self.update.effective_chat.type = "private"
+        self.checker.config_ready = False
+        await self.checker.edit_provider_command(self.update, self.context)
+        self.assertNotIn(self.user, self.checker.provider_edits)
+        self.assertIn("паузе", self.update.effective_message.reply_text.call_args.args[0])
+
+    async def test_edit_provider_handles_provider_disappearing(self):
+        await self.restart()
+        await self.add_provider()
+        self.bot.send_message.reset_mock()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        await self.step("1")
+        self.checker.persisted_providers.pop("openrouter")
+        self.checker.refresh_providers()
+        await self.step("2")
+        self.assertIn("больше не настроен", self.bot.send_message.call_args.kwargs["text"])
+        self.assertNotIn(self.user, self.checker.provider_edits)
+
     async def test_add_provider_rejects_existing_ids_and_requires_access(self):
         await self.restart()
         await self.add_provider()
@@ -402,6 +703,12 @@ class GistTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("не удалось расшифровать", text)
         self.assertNotIn("sk-or-secret-123", text)
         self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        text = self.update.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Нет провайдеров", text)
+        self.assertIn("openrouter", text)
+        self.assertIn("/delprovider", text)
+        self.assertNotIn(self.user, self.checker.provider_edits)
         await self.checker.del_provider_command(self.update, self.context)
         self.assertIn("(не удалось расшифровать)", self.update.effective_message.reply_text.call_args.args[0])
         await self.step("1")

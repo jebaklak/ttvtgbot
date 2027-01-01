@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from telegram.error import Forbidden
 
-from checker_config import Watch
+from checker_config import StoredProvider, Watch
 from provider_bot import ProviderBot
 from test_models import Provider
 
@@ -503,6 +503,22 @@ class TrackingTests(unittest.IsolatedAsyncioTestCase):
         confirmation = self.bot.send_message.call_args.kwargs["text"]
         self.assertIn("только в памяти", confirmation)
         self.assertNotIn("third-secret-key", confirmation)
+
+    async def test_provider_can_be_edited_in_memory_without_gist(self):
+        self.checker.persisted_providers["third"] = StoredProvider.create(
+            "third", "https://third.example/v1", "third-secret-key", ("m1",), "responses"
+        )
+        self.checker.refresh_providers()
+        self.context.args = []
+        await self.checker.edit_provider_command(self.update, self.context)
+        for value in ("1", "4", "2"):
+            await self.choose(value)
+        provider = self.checker.providers["third"]
+        self.assertEqual((provider.api_type, provider.models, provider.base_url),
+                         ("chat_completions", ("m1",), "https://third.example/v1"))
+        confirmation = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("Тип API", confirmation)
+        self.assertIn("в памяти", confirmation)
 
 
 if __name__ == "__main__":

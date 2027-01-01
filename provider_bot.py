@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from time import monotonic
 
@@ -12,14 +12,24 @@ from telegram import BotCommand, Update
 from telegram.error import Conflict, InvalidToken, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from checker_config import DEFAULT_INTERVAL_MINUTES, CheckerGist, Pair, Watch, validate_interval
-from test_models import DELAY_BETWEEN_MODELS, check_model, load_providers, redact_secrets
+from checker_config import (
+    DEFAULT_INTERVAL_MINUTES, CheckerGist, Pair, StoredProvider, Watch,
+    normalize_api_type, parse_provider_models, validate_api_key, validate_base_url,
+    validate_interval, validate_provider_id,
+)
+from test_models import (
+    DELAY_BETWEEN_MODELS, ORIGINATOR, USER_AGENT, Provider, check_model,
+    fetch_available_models, load_providers, redact_secrets,
+)
 
 
 LOGGER = logging.getLogger(__name__)
 HELP = (
     "🔎 Проверка доступа к моделям\n\n"
-    "/providers — провайдеры и наличие ключей\n"
+    "/providers — провайдеры, наличие ключей и модели\n"
+    "/available [провайдер] — запросить доступные модели у API через GET /models\n"
+    "/addprovider — добавить провайдера через бота\n"
+    "/delprovider — удалить провайдера, добавленного через бота\n"
     "/models [провайдер] — настроенные модели\n"
     "/check — проверить всех настроенных провайдеров\n"
     "/check xingchi — проверить одного провайдера\n"
@@ -68,11 +78,27 @@ class TrackingSelection:
     model: str | None = None
 
 
+@dataclass
+class ProviderSetup:
+    step: str
+    provider_id: str = ""
+    base_url: str = ""
+    api_type: str = ""
+    api_key: str = field(default="", repr=False)
+    available_models: tuple[str, ...] | None = None
+
+
 class ProviderBot:
     def __init__(self, providers, allowed_user_ids, token="", interval_minutes=DEFAULT_INTERVAL_MINUTES, *, store=None):
-        self.providers = providers
+        self.env_providers = dict(providers)
+        self.providers = dict(providers)
         self.allowed_user_ids = allowed_user_ids
-        self.secrets = [token, *(provider.api_key for provider in providers.values())]
+        self.token = token
+        self.persisted_providers = {}
+        self.unreadable_providers = {}
+        self.provider_setups = {}
+        self.provider_deletions = {}
+        self.refresh_secrets()
         self.task = None
         self.cancel_event = threading.Event()
         self.progress = "Проверка ещё не запускалась."
@@ -100,6 +126,35 @@ class ProviderBot:
             return "Не удалось сохранить изменения в Gist. Повтор через минуту."
         return "Настройки и статусы сохраняются в Gist."
 
+    def refresh_secrets(self):
+        self.secrets = [self.token, *(provider.api_key for provider in self.providers.values())]
+
+    def _provider_from_stored(self, stored):
+        return Provider(
+            stored.id, stored.base_url, stored.api_key, stored.models, stored.api_type,
+            user_agent=os.environ.get("MODEL_CHECK_USER_AGENT", USER_AGENT),
+            originator=os.environ.get("MODEL_CHECK_ORIGINATOR", ORIGINATOR),
+        )
+
+    def refresh_providers(self):
+        providers = dict(self.env_providers)
+        for provider_id, stored in self.persisted_providers.items():
+            providers[provider_id] = self._provider_from_stored(stored)
+        self.providers = providers
+        self.refresh_secrets()
+
+    def clear_provider_setup(self, user_id):
+        setup = self.provider_setups.pop(user_id, None)
+        if setup is not None:
+            setup.api_key = ""
+
+    async def fetch_provider_models(self, provider):
+        try:
+            return await asyncio.to_thread(fetch_available_models, provider)
+        except Exception as error:
+            LOGGER.error("Ошибка запроса списка моделей: %s", type(error).__name__)
+            return (), "Внутренняя ошибка запроса списка моделей"
+
     async def restore_config(self):
         if self.config_ready:
             return
@@ -111,7 +166,16 @@ class ProviderBot:
             LOGGER.error("Не удалось загрузить настройки из Gist: %s", type(error).__name__)
             return
         if loaded is not None:
-            self.interval_minutes, self.tracked_models = loaded
+            self.interval_minutes = loaded.interval_minutes
+            self.tracked_models = loaded.tracked_models
+            self.persisted_providers = loaded.providers
+            self.unreadable_providers = loaded.unreadable_providers
+            self.refresh_providers()
+            if self.unreadable_providers:
+                LOGGER.warning(
+                    "Не удалось расшифровать сохранённых провайдеров: %s",
+                    ", ".join(sorted(self.unreadable_providers)),
+                )
         now = monotonic()
         self.global_due = now + self.interval_minutes * 60
         for watches in self.tracked_models.values():
@@ -128,7 +192,10 @@ class ProviderBot:
         # Serialize inside the lock, on the event loop. Only immutable JSON goes
         # to the HTTP thread, and an older PATCH cannot overtake a newer one.
         async with self.save_lock:
-            content = self.store.serialize(self.interval_minutes, self.tracked_models)
+            content = self.store.serialize(
+                self.interval_minutes, self.tracked_models,
+                providers=self.persisted_providers, unreadable_providers=self.unreadable_providers,
+            )
             try:
                 await asyncio.to_thread(self.store.save, content)
                 self.save_pending = False
@@ -288,12 +355,17 @@ class ProviderBot:
         return True
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        self.tracking_selections.pop(update.effective_user.id, None)
+        user_id = update.effective_user.id
+        self.tracking_selections.pop(user_id, None)
+        self.clear_provider_setup(user_id)
+        self.provider_deletions.pop(user_id, None)
         await update.effective_message.reply_text(
             f"Общий интервал: {self.interval_minutes} мин.\n"
             "По умолчанию приходят полные автоотчёты. После /track бот сообщит о первом OK, "
             "затем только о потере доступа и восстановлении. После удаления последней модели "
             "уведомлений не будет. Ручной /check всегда показывает полный результат.\n"
+            "Провайдеров из Render можно дополнить через /addprovider: после ввода ключа бот "
+            "запросит доступные модели через GET /models. При сохранении в Gist API-ключи шифруются.\n"
             f"{self.storage_note}\n\n" + HELP
         )
 
@@ -305,8 +377,15 @@ class ProviderBot:
             return
         lines = ["Провайдеры (наличие ключа ещё не подтверждает доступ):"]
         for provider in self.providers.values():
+            source = " (из бота)" if provider.id in self.persisted_providers else ""
             key_status = "ключ задан" if provider.api_key else f"не задан {provider.key_env}"
-            lines.append(f"• {provider.id}: {key_status}; {provider.api_type}; моделей: {len(provider.models)}")
+            lines.append(f"• {provider.id}{source}: {key_status}; {provider.api_type}; моделей: {len(provider.models)}")
+        for provider_id in sorted(self.unreadable_providers):
+            lines.append(
+                f"• {provider_id}: не удалось расшифровать (возможно, сменился токен бота); "
+                "удалить: /delprovider"
+            )
+        lines.append("Доступные модели по версии API: /available [провайдер]")
         await self.send_text(update.effective_message, "\n".join(lines))
 
     def select_providers(self, name):
@@ -315,6 +394,41 @@ class ProviderBot:
         if name not in self.providers:
             raise ValueError("Неизвестный провайдер. Доступны: " + ", ".join(self.providers))
         return [self.providers[name]]
+
+    async def available_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.authorize(update):
+            return
+        try:
+            if len(context.args) > 1:
+                raise ValueError("Использование: /available [провайдер]")
+            selected = self.select_providers(context.args[0].lower() if context.args else "all")
+        except ValueError as error:
+            await self.send_text(update.effective_message, str(error))
+            return
+        ready = [provider for provider in selected if provider.api_key]
+        skipped = [provider.id for provider in selected if not provider.api_key]
+        if not ready:
+            await update.effective_message.reply_text(
+                "Не заданы API-ключи: " + ", ".join(provider.key_env for provider in selected)
+            )
+            return
+        await update.effective_message.reply_text(
+            "Запрашиваю доступные модели: " + ", ".join(provider.id for provider in ready)
+            + ".\nGET /models; это список API, а не проверка генерации."
+        )
+        sections = []
+        for provider in ready:
+            models, error = await self.fetch_provider_models(provider)
+            if error is not None:
+                sections.append(f"{provider.id}: ❌ {error}")
+            else:
+                lines = [f"{provider.id}: доступно моделей — {len(models)}"]
+                lines.extend(f"• {model}" for model in models)
+                sections.append("\n".join(lines))
+        if skipped:
+            sections.append("Пропущены провайдеры без ключей: " + ", ".join(skipped))
+        sections.append("Наличие модели в списке не гарантирует доступ к генерации; его проверяет /check.")
+        await self.send_text(update.effective_message, "\n\n".join(sections))
 
     async def models_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.authorize(update):
@@ -334,6 +448,8 @@ class ProviderBot:
             return
         user_id = update.effective_user.id
         self.tracking_selections.pop(user_id, None)
+        self.clear_provider_setup(user_id)
+        self.provider_deletions.pop(user_id, None)
         command, label = {
             "add": ("/track", "Добавление в отслеживание"),
             "remove": ("/untrack", "Удаление из отслеживания"),
@@ -360,6 +476,281 @@ class ProviderBot:
             lines.append(f"{number}. {provider_id}{note}")
         lines.append("Отправьте номер провайдера. Отмена: /cancel")
         await self.send_text(update.effective_message, "\n".join(lines))
+
+    def provider_prompt(self, setup):
+        if setup.step == "id":
+            return (
+                "Добавление провайдера. Шаг 1/5: отправьте ID провайдера, например openrouter.\n"
+                "Строчные латинские буквы, цифры и _, начинается с буквы. Отмена: /cancel"
+            )
+        if setup.step == "base_url":
+            return (
+                "Шаг 2/5: отправьте базовый URL API, например https://openrouter.ai/api/v1.\n"
+                "Бот сам добавит /responses или /chat/completions. Отмена: /cancel"
+            )
+        if setup.step == "api_type":
+            return (
+                "Шаг 3/5: тип API. Отправьте 1 для responses или 2 для chat_completions.\n"
+                "Отмена: /cancel"
+            )
+        if setup.step == "models":
+            return (
+                "Шаг 5/5: выберите модели из списка выше.\n"
+                "Отправьте номера через запятую (например 1,3), all — все модели, "
+                "manual — ввести ID вручную.\nОтмена: /cancel"
+            )
+        if setup.step == "models_manual":
+            return (
+                "Шаг 5/5: отправьте ID моделей через запятую, например gpt-6,model-2.\n"
+                "Пробелы внутри ID недопустимы. Отмена: /cancel"
+            )
+        return (
+            "Шаг 4/5: отправьте API-ключ одним сообщением без пробелов.\n"
+            "Я попытаюсь удалить это сообщение из чата, затем запрошу доступные модели через GET /models.\n"
+            "Ключ сохранится в Gist в зашифрованном виде только после выбора моделей. Отмена: /cancel"
+        )
+
+    def provider_setup_provider(self, setup):
+        return Provider(
+            setup.provider_id, setup.base_url, setup.api_key, (), setup.api_type,
+            user_agent=os.environ.get("MODEL_CHECK_USER_AGENT", USER_AGENT),
+            originator=os.environ.get("MODEL_CHECK_ORIGINATOR", ORIGINATOR),
+        )
+
+    def parse_discovered_models(self, setup, text):
+        available = setup.available_models or ()
+        if text.lower() == "all":
+            if len(available) > 200:
+                raise ValueError(
+                    "В списке больше 200 моделей: выберите нужные номера через запятую или отправьте manual."
+                )
+            return parse_provider_models(available)
+        parts = [part.strip() for part in text.split(",")]
+        if all(part.isascii() and part.isdigit() for part in parts):
+            if any(len(part) > 9 for part in parts):
+                raise ValueError(f"Номера моделей должны быть от 1 до {len(available)}.")
+            numbers = [int(part) for part in parts]
+            if any(number < 1 or number > len(available) for number in numbers):
+                raise ValueError(f"Номера моделей должны быть от 1 до {len(available)}.")
+            return parse_provider_models(tuple(available[number - 1] for number in numbers))
+        try:
+            chosen = parse_provider_models(text)
+        except ValueError:
+            raise ValueError("Отправьте номера моделей через запятую, all или manual.") from None
+        missing = [model for model in chosen if model not in available]
+        if missing:
+            preview = ", ".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+            raise ValueError(
+                f"Нет в списке доступных моделей: {preview}. Используйте номера, all или manual."
+            )
+        return chosen
+
+    async def complete_provider_setup(self, context, user_id, setup, models):
+        try:
+            stored = StoredProvider.create(
+                setup.provider_id, setup.base_url, setup.api_key, models, setup.api_type
+            )
+        except ValueError as error:
+            await self.send_private(
+                context.bot, user_id, f"{error}\nПопробуйте ещё раз. Отмена: /cancel"
+            )
+            return
+        self.persisted_providers[stored.id] = stored
+        self.clear_provider_setup(user_id)
+        self.refresh_providers()
+        await self.save_config()
+        if self.store is None:
+            key_note = "Gist не настроен: провайдер и ключ хранятся только в памяти до перезапуска."
+        else:
+            key_note = (
+                "Ключ хранится в Gist в зашифрованном виде; "
+                "при смене токена бота провайдера нужно добавить заново."
+            )
+        await self.send_private(
+            context.bot, user_id,
+            f"Провайдер {stored.id} добавлен: {len(stored.models)} моделей, {stored.api_type}.\n"
+            f"Проверить: /check {stored.id}\n"
+            "Добавить модели в отслеживание: /track\n"
+            f"{key_note}\n{self.storage_note}",
+        )
+
+    async def delete_secret_message(self, message):
+        delete = getattr(message, "delete", None)
+        if not callable(delete):
+            return True
+        try:
+            await delete()
+            return True
+        except TelegramError:
+            LOGGER.warning("Не удалось удалить сообщение с API-ключом; удалите его вручную")
+            return False
+
+    async def add_provider_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.can_edit_settings(update):
+            return
+        user_id = update.effective_user.id
+        if context.args:
+            await update.effective_message.reply_text(
+                "Вызовите /addprovider без аргументов, затем отправьте данные по шагам. Отмена: /cancel"
+            )
+            return
+        self.tracking_selections.pop(user_id, None)
+        self.provider_deletions.pop(user_id, None)
+        self.clear_provider_setup(user_id)
+        setup = ProviderSetup("id")
+        self.provider_setups[user_id] = setup
+        await update.effective_message.reply_text(self.provider_prompt(setup))
+
+    async def provider_setup_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.can_edit_settings(update):
+            return
+        user_id = update.effective_user.id
+        setup = self.provider_setups.get(user_id)
+        if setup is None:
+            return
+        text = (update.effective_message.text or "").strip()
+        if setup.step == "discovering":
+            await update.effective_message.reply_text(
+                "Список моделей ещё запрашивается. Подождите или /cancel."
+            )
+            return
+        if setup.step == "api_key":
+            deleted = await self.delete_secret_message(update.effective_message)
+            try:
+                setup.api_key = validate_api_key(text)
+            except ValueError as error:
+                note = "" if deleted else "\nНе удалось удалить сообщение с ключом — удалите его вручную."
+                await self.send_private(
+                    context.bot, user_id, f"{error}\nОтправьте ключ ещё раз. Отмена: /cancel{note}"
+                )
+                return
+            setup.step = "discovering"
+            waiting = f"Ключ принят. Запрашиваю доступные модели: GET {setup.base_url}/models ..."
+            if not deleted:
+                waiting += "\n⚠️ Не удалось удалить сообщение с ключом — удалите его из чата вручную."
+            await self.send_private(context.bot, user_id, redact_secrets(waiting, (setup.api_key,)))
+            provider = self.provider_setup_provider(setup)
+            models, error = await self.fetch_provider_models(provider)
+            if self.provider_setups.get(user_id) is not setup:
+                return
+            if error is not None:
+                setup.available_models = None
+                setup.step = "models_manual"
+                message = (
+                    f"Не удалось получить список доступных моделей: {error}\n"
+                    + self.provider_prompt(setup)
+                )
+                await self.send_private(context.bot, user_id, redact_secrets(message, (setup.api_key,)))
+                return
+            setup.available_models = models
+            setup.step = "models"
+            lines = [f"Доступные модели ({len(models)}) из GET /models:"]
+            lines.extend(f"{number}. {model}" for number, model in enumerate(models, 1))
+            lines.append("Наличие в списке не гарантирует доступ к генерации: его проверяет /check.")
+            lines.append(self.provider_prompt(setup))
+            await self.send_private(
+                context.bot, user_id, redact_secrets("\n".join(lines), (setup.api_key,))
+            )
+            return
+        if setup.step == "models":
+            if text.lower() in ("manual", "вручную"):
+                setup.step = "models_manual"
+                await self.send_private(
+                    context.bot, user_id, "Ручной ввод моделей.\n" + self.provider_prompt(setup)
+                )
+                return
+            try:
+                models = self.parse_discovered_models(setup, text)
+            except ValueError as error:
+                message = redact_secrets(
+                    f"{error}\n{self.provider_prompt(setup)}", (setup.api_key,)
+                )
+                await self.send_private(context.bot, user_id, message)
+                return
+            await self.complete_provider_setup(context, user_id, setup, models)
+            return
+        if setup.step == "models_manual":
+            try:
+                models = parse_provider_models(text)
+            except ValueError as error:
+                await self.send_private(
+                    context.bot, user_id, f"{error}\nПопробуйте ещё раз. Отмена: /cancel"
+                )
+                return
+            await self.complete_provider_setup(context, user_id, setup, models)
+            return
+        try:
+            if setup.step == "id":
+                provider_id = validate_provider_id(text)
+                if provider_id in self.providers or provider_id in self.unreadable_providers:
+                    raise ValueError("Провайдер с таким ID уже настроен. Удалить добавленного ботом: /delprovider")
+                setup.provider_id = provider_id
+                setup.step = "base_url"
+            elif setup.step == "base_url":
+                setup.base_url = validate_base_url(text)
+                setup.step = "api_type"
+            elif setup.step == "api_type":
+                api_type = {"1": "responses", "2": "chat_completions"}.get(text.lower(), text)
+                setup.api_type = normalize_api_type(api_type)
+                setup.step = "api_key"
+            else:
+                raise ValueError("Неизвестный шаг добавления; начните заново: /addprovider")
+        except ValueError as error:
+            await update.effective_message.reply_text(f"{error}\nПопробуйте ещё раз. Отмена: /cancel")
+            return
+        await update.effective_message.reply_text(self.provider_prompt(setup))
+
+    async def del_provider_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.can_edit_settings(update):
+            return
+        user_id = update.effective_user.id
+        if context.args:
+            await update.effective_message.reply_text(
+                "Вызовите /delprovider без аргументов, затем выберите номер."
+            )
+            return
+        self.tracking_selections.pop(user_id, None)
+        self.clear_provider_setup(user_id)
+        options = tuple(sorted(set(self.persisted_providers) | set(self.unreadable_providers)))
+        if not options:
+            self.provider_deletions.pop(user_id, None)
+            await update.effective_message.reply_text(
+                "Нет провайдеров, добавленных через бота. Провайдеры из переменных Render удаляются только в Render."
+            )
+            return
+        self.provider_deletions[user_id] = options
+        lines = ["Удаление провайдера. Выберите номер:"]
+        for number, provider_id in enumerate(options, 1):
+            note = " (не удалось расшифровать)" if provider_id in self.unreadable_providers else ""
+            lines.append(f"{number}. {provider_id}{note}")
+        lines.append("Отправьте номер. Отмена: /cancel")
+        await self.send_text(update.effective_message, "\n".join(lines))
+
+    async def provider_deletion_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await self.can_edit_settings(update):
+            return
+        user_id = update.effective_user.id
+        options = self.provider_deletions.get(user_id)
+        if options is None:
+            return
+        choices = {str(number): option for number, option in enumerate(options, 1)}
+        choice = choices.get((update.effective_message.text or "").strip())
+        if choice is None:
+            await update.effective_message.reply_text(
+                f"Отправьте номер от 1 до {len(options)} из списка. Отмена: /cancel"
+            )
+            return
+        self.provider_deletions.pop(user_id, None)
+        self.persisted_providers.pop(choice, None)
+        self.unreadable_providers.pop(choice, None)
+        self.refresh_providers()
+        await self.save_config()
+        text = f"Провайдер {choice} удалён из настроек бота."
+        if choice in self.env_providers:
+            text += "\nОн снова используется из переменных Render."
+        if any(provider_id == choice for watches in self.tracked_models.values() for provider_id, _ in watches):
+            text += "\nОтслеживаемые модели с этим провайдером сохранены; проверки по ним приостановлены."
+        await self.send_text(update.effective_message, text + "\n" + self.storage_note)
 
     async def track_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await self.begin_tracking_selection(update, context, "add")
@@ -415,6 +806,12 @@ class ProviderBot:
 
     async def tracking_selection_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_id = update.effective_user.id
+        if user_id in self.provider_setups:
+            await self.provider_setup_message(update, context)
+            return
+        if user_id in self.provider_deletions:
+            await self.provider_deletion_message(update, context)
+            return
         selection = self.tracking_selections.get(user_id)
         if selection is None or not await self.can_edit_settings(update):
             return
@@ -586,7 +983,10 @@ class ProviderBot:
     async def interval_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.can_edit_settings(update):
             return
-        self.tracking_selections.pop(update.effective_user.id, None)
+        user_id = update.effective_user.id
+        self.tracking_selections.pop(user_id, None)
+        self.clear_provider_setup(user_id)
+        self.provider_deletions.pop(user_id, None)
         if not context.args:
             await update.effective_message.reply_text(
                 f"Общий интервал: {self.interval_minutes} мин. Изменить: /interval 15\n"
@@ -616,7 +1016,22 @@ class ProviderBot:
     async def cancel_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await self.authorize(update):
             return
-        if self.tracking_selections.pop(update.effective_user.id, None) is not None:
+        user_id = update.effective_user.id
+        setup = self.provider_setups.get(user_id)
+        if setup is not None:
+            self.clear_provider_setup(user_id)
+            await update.effective_message.reply_text(
+                "Добавление провайдера отменено. Настройки не изменены.\n"
+                "Если нужно остановить текущую проверку, отправьте /cancel ещё раз."
+            )
+            return
+        if self.provider_deletions.pop(user_id, None) is not None:
+            await update.effective_message.reply_text(
+                "Удаление провайдера отменено. Настройки не изменены.\n"
+                "Если нужно остановить текущую проверку, отправьте /cancel ещё раз."
+            )
+            return
+        if self.tracking_selections.pop(user_id, None) is not None:
             await update.effective_message.reply_text(
                 "Выбор отменён. Список отслеживания не изменён.\n"
                 "Если нужно остановить текущую проверку, отправьте /cancel ещё раз."
@@ -636,7 +1051,9 @@ class ProviderBot:
 
 async def set_commands(application):
     commands = [
-        ("start", "Помощь"), ("providers", "Провайдеры"), ("models", "Настроенные модели"),
+        ("start", "Помощь"), ("providers", "Провайдеры"), ("available", "Доступные модели API"),
+        ("addprovider", "Добавить провайдера"), ("delprovider", "Удалить провайдера бота"),
+        ("models", "Настроенные модели"),
         ("check", "Проверить доступ"), ("status", "Ход проверки"), ("cancel", "Отменить проверку"),
         ("interval", "Общий интервал автопроверок"), ("modelinterval", "Интервал отдельной модели"),
         ("track", "Отслеживать модель"), ("untrack", "Убрать из отслеживания"), ("tracking", "Моё отслеживание"),
@@ -686,7 +1103,9 @@ def main():
         application.bot_data["checker"] = checker
         for command, handler in (
             ("start", checker.help_command), ("help", checker.help_command), ("id", checker.id_command),
-            ("providers", checker.providers_command), ("models", checker.models_command),
+            ("providers", checker.providers_command), ("available", checker.available_command),
+            ("addprovider", checker.add_provider_command), ("delprovider", checker.del_provider_command),
+            ("models", checker.models_command),
             ("check", checker.check_command), ("status", checker.status_command), ("cancel", checker.cancel_command),
             ("interval", checker.interval_command), ("modelinterval", checker.model_interval_command),
             ("track", checker.track_command), ("untrack", checker.untrack_command), ("tracking", checker.tracking_command),

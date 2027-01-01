@@ -34,6 +34,10 @@ class TrackingTests(unittest.IsolatedAsyncioTestCase):
         check_patch = patch("provider_bot.check_model", return_value=("WORKING", "OK"))
         self.check_model = check_patch.start()
         self.addCleanup(check_patch.stop)
+        fetch_patch = patch("provider_bot.fetch_available_models",
+                            return_value=(("m1", "m2"), None))
+        self.fetch = fetch_patch.start()
+        self.addCleanup(fetch_patch.stop)
         delay_patch = patch("provider_bot.DELAY_BETWEEN_MODELS", 0)
         delay_patch.start()
         self.addCleanup(delay_patch.stop)
@@ -488,6 +492,17 @@ class TrackingTests(unittest.IsolatedAsyncioTestCase):
         restarted = ProviderBot(self.checker.providers, self.checker.allowed_user_ids)
         self.assertEqual(restarted.tracked_models, {})
         self.assertEqual(restarted.tracking_selections, {})
+
+    async def test_provider_can_be_added_in_memory_without_gist(self):
+        await self.checker.add_provider_command(self.update, self.context)
+        for value in ("third", "https://third.example/v1", "1", "third-secret-key", "all"):
+            await self.choose(value)
+        provider = self.checker.providers["third"]
+        self.assertEqual((provider.base_url, provider.api_type, provider.models, provider.api_key),
+                         ("https://third.example/v1", "responses", ("m1", "m2"), "third-secret-key"))
+        confirmation = self.bot.send_message.call_args.kwargs["text"]
+        self.assertIn("только в памяти", confirmation)
+        self.assertNotIn("third-secret-key", confirmation)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 import requests
 
 from test_models import (
-    MODELS, ORIGINATOR, USER_AGENT, Provider, check_model, extract_text, load_providers,
-    read_json_response, read_response,
+    MODELS, ORIGINATOR, USER_AGENT, Provider, check_model, extract_text, fetch_available_models,
+    load_providers, read_json_response, read_response,
 )
 
 
@@ -121,6 +121,74 @@ class ResponseTests(unittest.TestCase):
         response = api_response(text='event: ping\n\ndata: invalid\n\ndata: []\n\ndata: [DONE]\n')
         self.assertEqual(read_response(response)[0], "WARNING")
         self.assertEqual(extract_text({"output": [None, {"content": [None]}]}), "")
+
+
+class ModelListTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = Provider("xingchi", "https://example.test/v1", "private-test-api-key", ("gpt-6",))
+        get_patch = patch("test_models.requests.get")
+        self.get = get_patch.start()
+        self.addCleanup(get_patch.stop)
+
+    def test_models_endpoint_request_and_parsing(self):
+        self.get.return_value = api_response(data={"data": [
+            {"id": "gpt-6"}, {"id": "gpt-6-sol"}, {"id": "gpt-6"}, {"name": "alias"},
+            {"id": "bad model"}, {"id": 123}, "plain-model",
+        ]})
+        self.assertEqual(fetch_available_models(self.provider),
+                         (("gpt-6", "gpt-6-sol", "alias", "plain-model"), None))
+        args, kwargs = self.get.call_args
+        self.assertEqual(args[0], "https://example.test/v1/models")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer private-test-api-key")
+        self.assertEqual(kwargs["headers"]["User-Agent"], USER_AGENT)
+        self.assertEqual(kwargs["headers"]["originator"], ORIGINATOR)
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(self.get.call_count, 1)
+
+    def test_models_accepts_raw_list_and_models_field(self):
+        for payload in ([{"id": "m1"}], {"models": [{"id": "m1"}]},
+                        {"data": [], "models": ["m1"]}):
+            with self.subTest(payload=payload):
+                self.get.return_value = api_response(data=payload)
+                self.assertEqual(fetch_available_models(self.provider), (("m1",), None))
+
+    def test_http_error_redacts_key_and_is_not_retried(self):
+        self.get.return_value = api_response(401, text="Invalid key: private-test-api-key")
+        models, error = fetch_available_models(self.provider)
+        self.assertEqual(models, ())
+        self.assertIn("HTTP 401", error)
+        self.assertIn("[REDACTED]", error)
+        self.assertNotIn("private-test-api-key", error)
+        self.assertEqual(self.get.call_count, 1)
+
+    def test_invalid_json_network_and_empty_responses(self):
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        response._content = b"not json"
+        response._content_consumed = True
+        self.get.return_value = response
+        self.assertIn("не является JSON", fetch_available_models(self.provider)[1])
+
+        self.get.side_effect = requests.ConnectionError("failed private-test-api-key")
+        error = fetch_available_models(self.provider)[1]
+        self.assertIn("Ошибка запроса /models", error)
+        self.assertIn("[REDACTED]", error)
+        self.assertNotIn("private-test-api-key", error)
+
+        self.get.side_effect = None
+        for payload in ({}, {"data": []}, []):
+            with self.subTest(payload=payload):
+                self.get.return_value = api_response(data=payload)
+                models, error = fetch_available_models(self.provider)
+                self.assertEqual(models, ())
+                self.assertIsNotNone(error)
+
+    def test_pre_cancelled_models_request(self):
+        event = threading.Event()
+        event.set()
+        self.assertEqual(fetch_available_models(self.provider, event), ((), "Проверка отменена"))
+        self.get.assert_not_called()
 
 
 class RequestTests(unittest.TestCase):

@@ -18,6 +18,7 @@ DELAY_BETWEEN_MODELS = 1
 DELAY_BEFORE_RETRY = 2
 MAX_RETRIES = 3
 TIMEOUT = (15, 90)
+MODEL_LIST_TIMEOUT = (15, 30)
 MODELS = [
     "gpt-6",
     "gpt-6-astra",
@@ -176,6 +177,65 @@ def read_response(response, cancel_event=None):
     if completed or answer:
         return "WORKING", answer or "Response completed"
     return "WARNING", "HTTP 200 but no completed response"
+
+
+def fetch_available_models(provider, cancel_event=None):
+    """Return (models, error) from an OpenAI-compatible GET /models endpoint."""
+    if cancel_event is not None and cancel_event.is_set():
+        return (), "Проверка отменена"
+
+    def safe(text):
+        return redact_secrets(text, (provider.api_key,))[:300]
+
+    headers = {
+        "Authorization": f"Bearer {provider.api_key}",
+        "Accept": "application/json",
+        "User-Agent": provider.user_agent,
+        "originator": provider.originator,
+        "Connection": "close",
+    }
+    try:
+        with requests.get(
+            f"{provider.base_url}/models", headers=headers,
+            timeout=MODEL_LIST_TIMEOUT, allow_redirects=False,
+        ) as response:
+            if response.status_code != 200:
+                return (), safe(f"HTTP {response.status_code}: {response.text}")
+            try:
+                data = response.json()
+            except ValueError:
+                return (), "Ответ /models не является JSON"
+    except requests.exceptions.RequestException as error:
+        return (), safe(f"Ошибка запроса /models: {error}")
+
+    if isinstance(data, list):
+        candidates = data
+    elif isinstance(data, dict):
+        candidates = data.get("data")
+        if not isinstance(candidates, list) or not candidates:
+            fallback = data.get("models")
+            if isinstance(fallback, list):
+                candidates = fallback
+    else:
+        candidates = None
+    if not isinstance(candidates, list):
+        return (), "Неожиданный формат ответа /models"
+    models = []
+    for item in candidates:
+        if isinstance(item, str):
+            model_id = item.strip()
+        elif isinstance(item, dict) and isinstance(item.get("id"), str):
+            model_id = item["id"].strip()
+        elif isinstance(item, dict) and isinstance(item.get("name"), str):
+            model_id = item["name"].strip()
+        else:
+            continue
+        if model_id and len(model_id) <= 200 and not any(c.isspace() for c in model_id):
+            models.append(model_id)
+    models = tuple(dict.fromkeys(models))
+    if not models:
+        return (), "Список моделей пуст или не распознан"
+    return models, None
 
 
 def check_model(model, provider=None, cancel_event=None):

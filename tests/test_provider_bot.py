@@ -70,7 +70,59 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.checker.providers_command(self.update, self.context)
         text = self.message.reply_text.call_args.args[0]
         self.assertIn("xingchi", text)
+        self.assertIn("/available", text)
         self.assertNotIn(self.provider.api_key, text)
+
+    async def test_available_fetches_models_for_providers_with_keys(self):
+        self.checker.providers["other"] = Provider("other", "https://example.test/v1", "", ("gpt-6",))
+        with patch("provider_bot.fetch_available_models",
+                   return_value=(("gpt-6", "gpt-6-sol"), None)) as fetch:
+            await self.checker.available_command(self.update, self.context)
+        fetch.assert_called_once_with(self.provider)
+        self.check_model.assert_not_called()
+        first = self.message.reply_text.call_args_list[0].args[0]
+        self.assertIn("xingchi", first)
+        text = "\n".join(call.args[0] for call in self.message.reply_text.call_args_list)
+        self.assertIn("• gpt-6", text)
+        self.assertIn("• gpt-6-sol", text)
+        self.assertIn("Пропущены провайдеры без ключей: other", text)
+        self.assertIn("не гарантирует доступ", text)
+        self.assertNotIn(self.provider.api_key, text)
+
+    async def test_available_validates_provider_and_requires_keys(self):
+        with patch("provider_bot.fetch_available_models") as fetch:
+            for args, expected in ((["missing"], "Неизвестный провайдер"),
+                                   (["xingchi", "extra"], "Использование: /available"),
+                                   (["xingchi", "xingchi"], "Использование: /available")):
+                self.context.args = args
+                await self.checker.available_command(self.update, self.context)
+                self.assertIn(expected, self.message.reply_text.call_args.args[0])
+            self.context.args = []
+            self.checker.providers["xingchi"] = Provider("xingchi", "https://example.test/v1", "", ("gpt-6",))
+            await self.checker.available_command(self.update, self.context)
+            self.assertIn("XINGCHI_API_KEY", self.message.reply_text.call_args.args[0])
+            fetch.assert_not_called()
+
+    async def test_available_one_provider_redacts_errors_and_rejects_unauthorized(self):
+        with patch("provider_bot.fetch_available_models",
+                   return_value=((), f"HTTP 401: {self.provider.api_key}")) as fetch:
+            self.context.args = ["xingchi"]
+            await self.checker.available_command(self.update, self.context)
+            fetch.assert_called_once_with(self.provider)
+            text = "\n".join(call.args[0] for call in self.message.reply_text.call_args_list)
+            self.assertIn("HTTP 401", text)
+            self.assertIn("[REDACTED]", text)
+            self.assertNotIn(self.provider.api_key, text)
+
+            self.message.reply_text.reset_mock()
+            self.context.args = []
+            self.update.effective_user.id = 999
+            await self.checker.available_command(self.update, self.context)
+            self.assertNotIn("xingchi", self.message.reply_text.call_args.args[0])
+            self.update.effective_user.id = 123
+            self.update.effective_chat.type = "group"
+            await self.checker.available_command(self.update, self.context)
+            self.assertEqual(fetch.call_count, 1)
 
     async def test_all_models_produce_text_report_without_attachments(self):
         await self.checker.check_command(self.update, self.context)
@@ -176,8 +228,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         application.bot_data = {"checker": self.checker}
         await initialize_bot(application)
         names = {command.command for command in application.bot.set_my_commands.call_args.args[0]}
-        self.assertTrue({"start", "providers", "models", "check", "status", "cancel", "id", "interval",
-                         "modelinterval", "track", "untrack", "tracking"} <= names)
+        self.assertTrue({"start", "providers", "available", "addprovider", "delprovider", "models",
+                         "check", "status", "cancel", "id", "interval", "modelinterval",
+                         "track", "untrack", "tracking"} <= names)
         application.job_queue.run_repeating.assert_called_once()
 
     async def test_scheduled_check_broadcasts_to_allowed_users(self):
